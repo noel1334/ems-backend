@@ -3,6 +3,7 @@ import {
   canSubmitPaystackPreview,
   explainPaystackAccountError,
   isPaystackSandboxResolveLimitError,
+  isDefinitivePaystackTransferRejection,
   isPaystackSinglePaymentSafeForPendingDisbursement,
   isSkippablePaystackAccountError,
   isSkippablePaystackRecipientError,
@@ -86,6 +87,30 @@ describe("company Paystack individual-transfer safety", () => {
       providerStatus: "FAILED",
       providerResponse: { _emsTransactionMap: [] },
     }])).toBe(false);
+  });
+});
+
+
+describe("company Paystack transfer submission error classification", () => {
+  it("treats explicit provider 4xx rejections as definitive", () => {
+    for (const statusCode of [400, 401, 403, 404, 422]) {
+      expect(isDefinitivePaystackTransferRejection({ statusCode })).toBe(true);
+    }
+    // Paystack's status:false response is surfaced by our client as AppError 422
+    // even though the HTTP response itself was 200.
+    expect(isDefinitivePaystackTransferRejection({
+      statusCode: 422,
+      details: { providerStatus: 200, providerMessage: "Insufficient balance" },
+    })).toBe(true);
+  });
+
+  it("keeps ambiguous, retryable, and upstream errors under review", () => {
+    for (const statusCode of [408, 409, 425, 429, 499, 500, 502, 503]) {
+      expect(isDefinitivePaystackTransferRejection({ statusCode })).toBe(false);
+    }
+    expect(isDefinitivePaystackTransferRejection(new Error("socket timeout"))).toBe(false);
+    expect(isDefinitivePaystackTransferRejection({ statusCode: 400, message: "System Malfunction - please try again" })).toBe(false);
+    expect(isDefinitivePaystackTransferRejection({ statusCode: 400, message: "Duplicate transfer reference already exists" })).toBe(false);
   });
 });
 

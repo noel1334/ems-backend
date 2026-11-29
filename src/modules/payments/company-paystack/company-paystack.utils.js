@@ -53,6 +53,29 @@ export function canSubmitPaystackPreview({ environment, validCount, insufficient
   return Boolean(providerValidationComplete);
 }
 
+
+/**
+ * A transfer initiation can be safely treated as rejected only when Paystack
+ * returned a definitive client-side rejection. Timeouts, duplicate-reference
+ * conflicts, throttling, and server/upstream errors remain uncertain because
+ * the provider may already have accepted the transfer.
+ */
+export function isDefinitivePaystackTransferRejection(error) {
+  const status = Number(error?.statusCode || error?.response?.status || 0);
+  if (!Number.isInteger(status) || status < 400 || status >= 500) return false;
+  const message = String(error?.details?.providerMessage || error?.message || "");
+  // Some duplicate/already-processing errors can be returned with a 400 as
+  // well as 409. Treat them as uncertain and require reference reconciliation.
+  if (/duplicate|already exists|already used|already processed|already submitted|reference.{0,50}(?:exists|used|processed)|transfer.{0,50}(?:already|processing|queued)/i.test(message)) return false;
+  // Paystack may describe processor/bank-side instability as a 4xx response.
+  // Those errors must remain under review rather than releasing the payroll row.
+  if (/system malfunction|temporarily unavailable|timed?\s*out|socket|gateway|internal server|upstream|processor.{0,30}(?:down|unavailable)/i.test(message)) return false;
+  // These responses can occur after a request has been accepted or while the
+  // provider is still processing it; never release the payroll row on them.
+  if ([408, 409, 425, 429, 499].includes(status)) return false;
+  return true;
+}
+
 /**
  * A still-pending employee can be sent as an individual Paystack transfer only
  * when no earlier company batch has an accepted or uncertain reference for the
