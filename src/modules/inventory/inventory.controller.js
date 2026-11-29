@@ -19,3 +19,5 @@ export const createLocation=asyncHandler(async(req,res)=>res.status(201).json({s
 export const suppliers=asyncHandler(async(req,res)=>res.json({success:true,data:{items:await service.listSuppliers(req.user.companyId)}}));
 export const createSupplier=asyncHandler(async(req,res)=>res.status(201).json({success:true,data:await service.createSupplier(req.user.companyId,body(v.supplierSchema,req.body),req.user.userId)}));
 export const employeeTransactions=asyncHandler(async(req,res)=>res.json({success:true,data:{items:await service.listEmployeeTransactions(req.user.companyId,req.user.employeeId)}}));
+
+export const cancel=asyncHandler(async(req,res)=>res.json({success:true,data:await service.cancelTransaction(req.user.companyId,req.user.userId,req.params.id,{ipAddress:req.ip,userAgent:req.get("user-agent")})}));

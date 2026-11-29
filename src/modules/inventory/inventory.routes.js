@@ -13,6 +13,7 @@ router.post("/transactions",requirePermission("inventory","transactions","CREATE
 router.get("/transactions",requirePermission("inventory","transactions","READ"),c.transactions);
 router.post("/transactions/:id/confirm",requirePermission("inventory","transactions","APPROVE"),c.confirm);
 router.post("/transactions/:id/dispute",requirePermission("inventory","transactions","APPROVE"),c.dispute);
+router.post("/transactions/:id/cancel",requirePermission("inventory","transactions","UPDATE"),c.cancel);
 router.get("/ledger",requirePermission("inventory","ledger","READ"),c.ledger);
 router.post("/receipts",requirePermission("inventory","ledger","CREATE"),c.receive);
 router.post("/adjustments",requirePermission("inventory","ledger","UPDATE"),c.adjust);

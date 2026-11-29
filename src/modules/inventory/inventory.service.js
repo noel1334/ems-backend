@@ -89,3 +89,19 @@ export const createLocation=async(companyId,data,actorUserId)=>{const x=await pr
 export const listSuppliers=async(companyId)=>prisma.inventorySupplier.findMany({where:{companyId},orderBy:{name:"asc"}});
 export const createSupplier=async(companyId,data,actorUserId)=>{const x=await prisma.inventorySupplier.create({data:{...data,companyId}});await writeAudit(prisma,{companyId,actorUserId,action:"CREATE",module:"inventory",resource:"supplier",resourceId:x.id});return x;};
 export const listEmployeeTransactions=async(companyId,employeeId)=>prisma.inventoryTransaction.findMany({where:{companyId,employeeId},orderBy:{createdAt:"desc"},include:{item:{select:{id:true,name:true,sku:true,unit:true}},verification:{select:{method:true,provider:true,createdAt:true}}}});
+
+export const cancelTransaction = async (companyId, actorUserId, transactionId, context={}) => {
+  const result = await prisma.$transaction(async (tx) => {
+    const row = await tx.inventoryTransaction.findFirst({ where: { id: transactionId, companyId }, include: { item: true } });
+    if (!row) throw new AppError("Inventory transaction not found", 404, "INVENTORY_TRANSACTION_NOT_FOUND");
+    if (row.status !== "PENDING_EMPLOYEE_CONFIRMATION") throw new AppError("Only pending inventory transactions can be cancelled", 409, "TRANSACTION_NOT_CANCELLABLE");
+    if (row.type === "ISSUE") {
+      const item = await lockItem(companyId, row.itemId, tx);
+      if (Number(item.reservedQuantity) < row.quantity) throw new AppError("Reserved stock is inconsistent; contact an inventory administrator", 409, "INVENTORY_RESERVATION_CONFLICT");
+      await tx.inventoryItem.update({ where: { id: row.itemId }, data: { reservedQuantity: { decrement: row.quantity } } });
+    }
+    return tx.inventoryTransaction.update({ where: { id: row.id }, data: { status: "CANCELLED", employeeNote: "Cancelled by storekeeper" } });
+  });
+  await writeAudit(prisma, { companyId, actorUserId, action: "UPDATE", module: "inventory", resource: "transaction", resourceId: result.id, ipAddress: context.ipAddress, userAgent: context.userAgent, metadata: { status: "CANCELLED" } });
+  return result;
+};
