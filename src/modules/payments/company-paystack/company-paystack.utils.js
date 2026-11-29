@@ -53,6 +53,49 @@ export function canSubmitPaystackPreview({ environment, validCount, insufficient
   return Boolean(providerValidationComplete);
 }
 
+/**
+ * A still-pending employee can be sent as an individual Paystack transfer only
+ * when no earlier company batch has an accepted or uncertain reference for the
+ * employee. Paystack batch records are deliberately fail-closed when the
+ * transaction map is missing. A batch explicitly marked as having initiated no
+ * transfers is safe to bypass, provided its saved map does not contain the row.
+ */
+export function isPaystackSinglePaymentSafeForPendingDisbursement(disbursementId, batches = []) {
+  const id = String(disbursementId || "").trim();
+  if (!id || !Array.isArray(batches)) return false;
+
+  const terminalBatchStatuses = new Set(["SUCCESS", "TEST_SUCCESS", "COMPLETED_WITH_ERRORS"]);
+  for (const batch of batches) {
+    const response = batch?.providerResponse && typeof batch.providerResponse === "object"
+      ? batch.providerResponse
+      : {};
+    const status = String(batch?.providerStatus || "").trim().toUpperCase();
+    const explicitlyNoTransfers = ["FAILED", "SUBMISSION_REJECTED"].includes(status)
+      && response.transfersInitiated === false;
+    if (explicitlyNoTransfers) continue;
+
+    const map = response._emsTransactionMap;
+    if (!Array.isArray(map)) return false;
+    if (map.some((item) => String(item?.disbursementId || "").trim() === id)) return false;
+    if (map.length === 0) return false;
+
+    // An in-flight BULK batch is safe to bypass only after every intended row
+    // has a persisted reference and every chunk has been accepted by Paystack.
+    // A SINGLE OTP or any unknown submission must be reconciled first.
+    const knownSubmittedBatchStatus = ["PROCESSING", "AWAITING_VERIFICATION"].includes(status);
+    const completeBulkSubmission = knownSubmittedBatchStatus
+      && batch?.transferMode === "BULK"
+      && Number(batch?.totalTransactions) > 0
+      && map.length === Number(batch.totalTransactions)
+      && Array.isArray(response.chunks)
+      && response.chunks.length > 0
+      && response.chunks.every((chunk) => String(chunk?.status || "").toUpperCase() === "ACCEPTED");
+    if (!terminalBatchStatuses.has(status) && !completeBulkSubmission) return false;
+  }
+
+  return true;
+}
+
 
 /** Prepare recipients independently so one bad beneficiary does not block valid colleagues. */
 export async function preparePaystackRecipients(employees, createRecipient, summarizeFailure, concurrency = 4) {

@@ -3,6 +3,7 @@ import {
   canSubmitPaystackPreview,
   explainPaystackAccountError,
   isPaystackSandboxResolveLimitError,
+  isPaystackSinglePaymentSafeForPendingDisbursement,
   isSkippablePaystackAccountError,
   isSkippablePaystackRecipientError,
   partitionPaystackEmployees,
@@ -10,6 +11,83 @@ import {
   recipientFailureSummary,
   shouldResolvePaystackAccounts,
 } from "../../src/modules/payments/company-paystack/company-paystack.utils.js";
+
+
+describe("company Paystack individual-transfer safety", () => {
+  it("allows a fresh pending employee when there are no earlier Paystack batches", () => {
+    expect(isPaystackSinglePaymentSafeForPendingDisbursement("d1", [])).toBe(true);
+  });
+
+  it("blocks an employee already mapped to an earlier Paystack batch", () => {
+    expect(isPaystackSinglePaymentSafeForPendingDisbursement("d1", [{
+      providerStatus: "TEST_SUCCESS",
+      transferMode: "BULK",
+      totalTransactions: 1,
+      providerResponse: { _emsTransactionMap: [{ reference: "ref-1", disbursementId: "d1" }] },
+    }])).toBe(false);
+  });
+
+  it("allows a pending employee omitted from a fully submitted bulk reference map", () => {
+    expect(isPaystackSinglePaymentSafeForPendingDisbursement("d2", [{
+      providerStatus: "PROCESSING",
+      transferMode: "BULK",
+      totalTransactions: 1,
+      providerResponse: {
+        _emsTransactionMap: [{ reference: "ref-1", disbursementId: "d1" }],
+        chunks: [{ status: "ACCEPTED" }],
+      },
+    }])).toBe(true);
+  });
+
+  it("blocks a batch while it is still submitting or its result is uncertain", () => {
+    expect(isPaystackSinglePaymentSafeForPendingDisbursement("d2", [{
+      providerStatus: "SUBMISSION_UNKNOWN",
+      transferMode: "BULK",
+      totalTransactions: 1,
+      providerResponse: {
+        _emsTransactionMap: [{ reference: "ref-1", disbursementId: "d1" }],
+        chunks: [{ status: "SUBMITTING" }],
+      },
+    }])).toBe(false);
+    // Even apparently accepted chunks cannot override an unknown overall outcome.
+    expect(isPaystackSinglePaymentSafeForPendingDisbursement("d2", [{
+      providerStatus: "SUBMISSION_UNKNOWN",
+      transferMode: "BULK",
+      totalTransactions: 1,
+      providerResponse: {
+        _emsTransactionMap: [{ reference: "ref-1", disbursementId: "d1" }],
+        chunks: [{ status: "ACCEPTED" }],
+      },
+    }])).toBe(false);
+    expect(isPaystackSinglePaymentSafeForPendingDisbursement("d2", [{
+      providerStatus: "PROCESSING",
+      transferMode: "BULK",
+      totalTransactions: 2,
+      providerResponse: {
+        _emsTransactionMap: [{ reference: "ref-1", disbursementId: "d1" }],
+        chunks: [{ status: "ACCEPTED" }],
+      },
+    }])).toBe(false);
+  });
+
+  it("fails closed when a batch has no transaction map", () => {
+    expect(isPaystackSinglePaymentSafeForPendingDisbursement("d1", [{
+      providerStatus: "SUBMISSION_UNKNOWN",
+      providerResponse: { error: "network timeout" },
+    }])).toBe(false);
+  });
+
+  it("allows an explicitly failed batch only when it confirms no transfers were initiated", () => {
+    expect(isPaystackSinglePaymentSafeForPendingDisbursement("d1", [{
+      providerStatus: "FAILED",
+      providerResponse: { transfersInitiated: false },
+    }])).toBe(true);
+    expect(isPaystackSinglePaymentSafeForPendingDisbursement("d1", [{
+      providerStatus: "FAILED",
+      providerResponse: { _emsTransactionMap: [] },
+    }])).toBe(false);
+  });
+});
 
 describe("company Paystack account validation", () => {
   it("skips real bank lookups by default in test mode", () => {

@@ -14,7 +14,8 @@ Paystack's transfer API uses `source: "balance"`. That means the money comes fro
 - Live mode requires the individual tenant's Paystack business account to be approved/enabled for Transfers.
 - Paystack requires a recipient to be created with `type: nuban`, account number, bank code, and NGN currency. Recipient codes are cached on the employee bank account but the cache fingerprint is keyed by the tenant's Paystack secret and environment, so changing the tenant key invalidates the cached recipient.
 - Amounts are converted to integer kobo using decimal arithmetic. References are generated uniquely for each employee payment.
-- A one-employee payroll uses `POST /transfer`. If Paystack returns `otp`, the company administrator enters the OTP sent by Paystack and EMS calls `/transfer/finalize_transfer`.
+- An individual employee can be paid from the payroll register even when the period contains other pending employees. EMS sends only that selected employee through `POST /transfer`; if Paystack returns `otp`, the company administrator enters the OTP sent by Paystack and EMS calls `/transfer/finalize_transfer`. The same endpoint also supports retries, but only after the original individual transfer is verified as definitively failed.
+- Individual payment is available only while the payroll period is active and finalized, the disbursement still has no provider/reference, and no earlier accepted or uncertain batch reference contains that employee. EMS rechecks the batch reference map inside a serializable transaction. Unknown or incomplete batch reference maps are blocked rather than risking a duplicate salary.
 - A payroll with multiple employees uses `POST /transfer/bulk`. Each provider request contains at most 100 transfers. For larger payrolls, EMS partitions the register into batches of 100 and waits at least five seconds between requests, as Paystack documents. Each chunk's references and state are saved before the provider request so partial submission can be reconciled.
 - Paystack bulk transfers require Transfers OTP to be disabled in the company's own Paystack Dashboard. EMS does not disable or bypass this setting. If the provider rejects bulk transfer because OTP/transfer approval is enabled, EMS displays an actionable error.
 - Live account Name Enquiry is performed before submission and the resolved name is compared with the saved employee name. Sandbox resolution is skipped by default because test keys and demo bank accounts may not support real account lookups.
@@ -39,6 +40,9 @@ Mounted under `/api/v1/payroll/paystack-company`:
 - `POST /payroll/submit` body `{ "payrollPeriodId": "...", "previewFingerprint": "..." }`
 - `POST /batches/:id/authorize` body `{ "otp": "..." }`
 - `POST /batches/:id/refresh`
+- `POST /payroll/:periodId/disbursements/:disbursementId/single-transfer`
+- `POST /disbursements/:disbursementId/single-transfer/authorize` body `{ "otp": "123456" }`
+- `POST /disbursements/:disbursementId/single-transfer/refresh`
 
 All routes require authentication and payroll READ or APPROVE permission. Company scope is taken from the authenticated user; the client cannot supply a different company ID.
 
@@ -55,7 +59,7 @@ Run `node scripts/add-company-paystack-schema.mjs` once after applying the patch
 5. Paystack transfer fees are charged in addition to salary principal. Preview estimates Nigerian fees using the existing configurable EMS payout fee helper. The provider remains authoritative for actual charges and available balance. Confirm the tenant's current fee agreement and any applicable stamp duty before live payouts.
 6. Sandbox success is a simulation. Only a live, verified successful transfer changes the EMS payroll/disbursement state to `PAID`.
 7. Backend build/tests and frontend build do not prove a live bank credit. First use a test key and a Paystack test account, then use a live account only after the tenant's transfer eligibility is approved.
-8. `CompanyPaystackBatch` locks an unresolved batch. Do not retry a request marked `SUBMISSION_UNKNOWN` or `AWAITING_VERIFICATION` until it has been reconciled with Paystack; this prevents duplicate salaries when the provider response times out.
+8. `CompanyPaystackBatch` locks an unresolved batch. Do not retry a request marked `SUBMISSION_UNKNOWN` or awaiting authorization/verification until it has been reconciled with Paystack; this prevents duplicate salaries when the provider response times out. Individual transfer and batch row claims are conditional and serialized so the same pending payroll row cannot be claimed by both paths.
 9. Paystack's optional Transfer Approval URL callback is not implemented in this release. Do not configure that callback for the tenant's account with this integration. Webhook status notifications are supported; the admin can also run manual verification from EMS.
 
 ## Research references
@@ -67,6 +71,8 @@ Official Paystack documentation used for this integration:
 - How transfers work, statuses and webhooks: https://paystack.com/docs/transfers/how-transfers-work/
 - Transfer recipients: https://paystack.com/docs/api/transfer-recipient/
 - API reference: https://paystack.com/docs/api/transfer/
+- Transfer approval and OTP: https://paystack.com/docs/v2/disbursements/transfers/transfer-approval
+- First test transfer tutorial: https://paystack.com/docs/v2/disbursements/get-started
 
 GitHub implementation references reviewed:
 

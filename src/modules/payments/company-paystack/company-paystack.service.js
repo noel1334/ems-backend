@@ -5,7 +5,7 @@ import AppError from "../../../common/errors/AppError.js";
 import { claimPayrollFundingRoute } from "../../payroll/payroll.funding-route.service.js";
 import { encryptCompanyPaystackSecret, decryptCompanyPaystackSecret } from "./company-paystack.crypto.js";
 import { companyPaystackEndpoints } from "./company-paystack.client.js";
-import { canSubmitPaystackPreview, explainPaystackAccountError, isPaystackSandboxResolveLimitError, isSkippablePaystackAccountError, partitionPaystackEmployees, preparePaystackRecipients, recipientFailureSummary, shouldResolvePaystackAccounts } from "./company-paystack.utils.js";
+import { canSubmitPaystackPreview, explainPaystackAccountError, isPaystackSandboxResolveLimitError, isPaystackSinglePaymentSafeForPendingDisbursement, isSkippablePaystackAccountError, partitionPaystackEmployees, preparePaystackRecipients, recipientFailureSummary, shouldResolvePaystackAccounts } from "./company-paystack.utils.js";
 import { estimatePaystackTransferFee } from "../../payroll/payroll.payout.config.js";
 
 const asText = (value) => String(value ?? "").trim();
@@ -477,7 +477,14 @@ export async function submitPayroll(companyId, periodId, userId, previewFingerpr
     if (mode === "SINGLE") {
       const item = prepared[0];
       const referenceMap = [{ reference: item.reference, disbursementId: item.disbursementId }];
-      await prisma.payrollDisbursement.update({ where: { id: item.disbursementId }, data: { fundingRoute: "DIRECT_PROVIDER", provider: "PAYSTACK_COMPANY", method: "PAYSTACK_COMPANY_DIRECT", externalReference: item.reference, status: "PROCESSING", providerStatus: "SUBMITTING", providerResponse: { phase: "SUBMITTING" }, failureReason: null } });
+      await prisma.$transaction(async (tx) => {
+        const claimed = await tx.payrollDisbursement.updateMany({
+          where: { id: item.disbursementId, companyId, periodId, status: "PENDING", provider: null, externalReference: null },
+          data: { fundingRoute: "DIRECT_PROVIDER", provider: "PAYSTACK_COMPANY", method: "PAYSTACK_COMPANY_DIRECT", externalReference: item.reference, status: "PROCESSING", providerStatus: "SUBMITTING", providerResponse: { phase: "SUBMITTING" }, failureReason: null },
+        });
+        if (claimed.count !== 1) throw new AppError("A payroll row changed after preview and could not be reserved for the Paystack batch. No transfer was sent for this row; refresh and preview again.", 409, { code: "PAYSTACK_BATCH_ROW_ALREADY_CLAIMED" });
+        await tx.companyPaystackBatch.update({ where: { id: batch.id }, data: { providerResponse: { ...skippedMetadata, transfersInitiated: false, _emsTransactionMap: referenceMap, reference: item.reference } } });
+      }, { isolationLevel: "Serializable" });
       await prisma.companyPaystackBatch.update({ where: { id: batch.id }, data: { providerResponse: { ...skippedMetadata, transfersInitiated: true, _emsTransactionMap: referenceMap, reference: item.reference } } });
       const result = await companyPaystackEndpoints.initiateSingle(connection, { source: "balance", amount: item.amountKobo, recipient: item.recipientCode, reference: item.reference, reason: `EMS salary ${periodId}`.slice(0, 100), currency: "NGN" });
       const data = result.data || {};
@@ -505,14 +512,29 @@ export async function submitPayroll(companyId, periodId, userId, previewFingerpr
     for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
       const chunk = chunks[chunkIndex];
       const chunkReferences = chunk.map((item) => ({ reference: item.reference, disbursementId: item.disbursementId }));
-      await prisma.payrollDisbursement.updateMany({
-        where: { id: { in: chunk.map((item) => item.disbursementId) }, companyId, status: "PENDING", provider: null },
-        data: { fundingRoute: "DIRECT_PROVIDER", provider: "PAYSTACK_COMPANY", method: "PAYSTACK_COMPANY_DIRECT", status: "PROCESSING", providerStatus: "SUBMITTING", failureReason: null },
-      });
-      transactionMap.push(...chunkReferences);
       const chunkMeta = { index: chunkIndex + 1, status: "SUBMITTING", count: chunk.length, references: chunkReferences.map((item) => item.reference) };
+      const nextTransactionMap = [...transactionMap, ...chunkReferences];
+      const nextChunkResults = [...chunkResults, chunkMeta];
+      await prisma.$transaction(async (tx) => {
+        // Reserve every row in this chunk atomically. An individual transfer may
+        // have claimed one since preview; never send a batch containing that row.
+        for (const item of chunk) {
+          const claimed = await tx.payrollDisbursement.updateMany({
+            where: { id: item.disbursementId, companyId, periodId, status: "PENDING", provider: null, externalReference: null },
+            data: { fundingRoute: "DIRECT_PROVIDER", provider: "PAYSTACK_COMPANY", method: "PAYSTACK_COMPANY_DIRECT", externalReference: item.reference, status: "PROCESSING", providerStatus: "SUBMITTING", failureReason: null },
+          });
+          if (claimed.count !== 1) throw new AppError("A payroll row changed after preview and could not be reserved for the Paystack batch. No transfer was sent for this chunk; refresh and preview again.", 409, { code: "PAYSTACK_BATCH_ROW_ALREADY_CLAIMED", details: { disbursementId: item.disbursementId } });
+        }
+        await tx.companyPaystackBatch.update({
+          where: { id: batch.id },
+          data: {
+            providerStatus: chunkIndex === 0 ? "SUBMITTING" : "PROCESSING",
+            providerResponse: { ...skippedMetadata, transfersInitiated: false, _emsTransactionMap: nextTransactionMap, chunks: nextChunkResults },
+          },
+        });
+      }, { isolationLevel: "Serializable" });
+      transactionMap.push(...chunkReferences);
       chunkResults.push(chunkMeta);
-      await prisma.companyPaystackBatch.update({ where: { id: batch.id }, data: { providerStatus: chunkIndex === 0 ? "SUBMITTING" : "PROCESSING", providerResponse: { ...skippedMetadata, _emsTransactionMap: transactionMap, chunks: chunkResults } } });
       try {
         // Persist intent immediately before the provider call. If the network drops,
         // the batch is treated as uncertain and reconciled rather than resubmitted.
@@ -652,7 +674,7 @@ function singleTransferAudit(row) {
 export async function submitSinglePayrollTransfer(companyId, periodId, disbursementId, userId) {
   const connection = await requiredConnection(companyId);
   const row = await prisma.payrollDisbursement.findFirst({
-    where: { id: disbursementId, companyId, periodId, provider: "PAYSTACK_COMPANY" },
+    where: { id: disbursementId, companyId, periodId },
     include: {
       employee: {
         select: {
@@ -664,18 +686,44 @@ export async function submitSinglePayrollTransfer(companyId, periodId, disbursem
     },
   });
   if (!row) throw new AppError("Paystack payroll disbursement was not found for this company and payroll period.", 404);
-  if (row.status !== "FAILED") {
-    throw new AppError("Single-transfer retry is available only for an individually confirmed failed Paystack transfer. Processing transfers must be refreshed, not resubmitted.", 409, { code: "PAYSTACK_SINGLE_RETRY_NOT_ALLOWED" });
+
+  const isConfirmedFailedRetry = row.status === "FAILED" && row.provider === "PAYSTACK_COMPANY";
+  const isUnsubmittedPendingRow = row.status === "PENDING" && !row.provider && !row.externalReference;
+  if (!isConfirmedFailedRetry && !isUnsubmittedPendingRow) {
+    throw new AppError(
+      "This employee cannot be sent individually. A new transfer must still be pending without a provider reference; a retry is allowed only after Paystack has confirmed the original individual transfer failed.",
+      409,
+      { code: "PAYSTACK_SINGLE_RETRY_NOT_ALLOWED" },
+    );
   }
-  if (!row.verifiedAt || !finalPaystackFailureStatuses.has(String(row.providerStatus || "").toUpperCase())) {
+  if (isConfirmedFailedRetry && (!row.verifiedAt || !finalPaystackFailureStatuses.has(String(row.providerStatus || "").toUpperCase()))) {
     throw new AppError("Paystack has not confirmed a final failure for this transfer. Refresh and reconcile its original reference before retrying.", 409, { code: "PAYSTACK_SINGLE_RETRY_UNVERIFIED" });
   }
-  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null }, select: { id: true, status: true } });
-  if (!period || period.status !== "FINALIZED") {
-    throw new AppError("The payroll period must remain finalized before a failed employee payment can be retried.", 409, { code: "PAYSTACK_SINGLE_PERIOD_NOT_FINALIZED" });
+
+  const period = await prisma.payrollPeriod.findFirst({
+    where: { id: periodId, companyId, deletedAt: null },
+    select: { id: true, status: true, isActive: true },
+  });
+  if (!period || period.status !== "FINALIZED" || period.isActive === false) {
+    throw new AppError("Individual salary transfers are available only for an active, finalized payroll period.", 409, { code: "PAYSTACK_SINGLE_PERIOD_NOT_FINALIZED" });
   }
+
+  if (isUnsubmittedPendingRow) {
+    const periodBatches = await prisma.companyPaystackBatch.findMany({
+      where: { companyId, payrollPeriodId: periodId },
+      select: { providerStatus: true, providerResponse: true, transferMode: true, totalTransactions: true },
+    });
+    if (!isPaystackSinglePaymentSafeForPendingDisbursement(row.id, periodBatches)) {
+      throw new AppError(
+        "This employee may already be included in an accepted or uncertain Paystack batch. Refresh and reconcile the original batch before sending an individual transfer.",
+        409,
+        { code: "PAYSTACK_SINGLE_BATCH_REFERENCE_UNSAFE" },
+      );
+    }
+  }
+
   if (!row.payrollItem || new Decimal(row.amount).minus(row.payrollItem.netSalary).abs().greaterThan("0.001")) {
-    throw new AppError("The disbursement amount no longer matches the finalized payroll net salary. Do not retry until payroll is reconciled.", 409, { code: "PAYSTACK_SINGLE_AMOUNT_MISMATCH" });
+    throw new AppError("The disbursement amount no longer matches the finalized payroll net salary. Reconcile payroll before sending this transfer.", 409, { code: "PAYSTACK_SINGLE_AMOUNT_MISMATCH" });
   }
 
   const selected = bankForEmployee(row.employee);
@@ -684,13 +732,13 @@ export async function submitSinglePayrollTransfer(companyId, periodId, disbursem
   const bankDirectory = await companyPaystackEndpoints.banks(connection);
   const supported = new Set((bankDirectory.data || []).filter((bank) => bank.active !== false).map((bank) => String(bank.code)));
   if (!supported.has(selected.bankCode)) {
-    throw new AppError(`Paystack bank code ${selected.bankCode} is not in the current company Paystack bank directory. Update and save the employee's Paystack bank selection before retrying.`, 422, { code: "PAYSTACK_SINGLE_BANK_CODE_UNSUPPORTED" });
+    throw new AppError(`Paystack bank code ${selected.bankCode} is not in the current company Paystack bank directory. Update and save the employee's Paystack bank selection before sending.`, 422, { code: "PAYSTACK_SINGLE_BANK_CODE_UNSUPPORTED" });
   }
 
   if (shouldResolvePaystackAccounts(connection.environment)) {
     const resolved = (await companyPaystackEndpoints.resolveAccount(connection, account.accountNumber, selected.bankCode)).data || {};
     if (String(resolved.account_number || "") !== String(account.accountNumber) || !namesCompatible(account.accountName, resolved.account_name)) {
-      throw new AppError(`Paystack's current account enquiry does not match the saved employee bank details${resolved.account_name ? ` (provider name: ${resolved.account_name})` : ""}. Update the employee's bank account before retrying.`, 422, { code: "PAYSTACK_SINGLE_BENEFICIARY_MISMATCH" });
+      throw new AppError(`Paystack's current account enquiry does not match the saved employee bank details${resolved.account_name ? ` (provider name: ${resolved.account_name})` : ""}. Update the employee's bank account before sending.`, 422, { code: "PAYSTACK_SINGLE_BENEFICIARY_MISMATCH" });
     }
   }
 
@@ -716,17 +764,37 @@ export async function submitSinglePayrollTransfer(companyId, periodId, disbursem
   });
   const reference = newReference();
   const audit = singleTransferAudit(row);
-  const singleMetadata = { _emsSingleTransfer: true, ...audit, status: "SUBMITTING" };
+  const singleMetadata = {
+    _emsSingleTransfer: true,
+    ...audit,
+    status: "SUBMITTING",
+    paidFromUnsubmittedPendingRow: isUnsubmittedPendingRow,
+  };
 
   const claim = await prisma.$transaction(async (tx) => {
     await claimPayrollFundingRoute(tx, { companyId, periodId, fundingRoute: "DIRECT_PROVIDER", provider: "PAYSTACK" });
+    if (isUnsubmittedPendingRow) {
+      // Recheck the provider's original batch map inside the serializable claim
+      // transaction, so a concurrent batch submission cannot race this transfer.
+      const latestBatches = await tx.companyPaystackBatch.findMany({
+        where: { companyId, payrollPeriodId: periodId },
+        select: { providerStatus: true, providerResponse: true, transferMode: true, totalTransactions: true },
+      });
+      if (!isPaystackSinglePaymentSafeForPendingDisbursement(row.id, latestBatches)) {
+        throw new AppError("A Paystack batch now contains this employee or has an uncertain reference map. Refresh and reconcile that batch before paying individually.", 409, { code: "PAYSTACK_SINGLE_BATCH_RACE_BLOCKED" });
+      }
+    }
     return tx.payrollDisbursement.updateMany({
-      where: {
-        id: row.id, companyId, periodId, provider: "PAYSTACK_COMPANY", status: "FAILED",
-        providerStatus: { in: [...finalPaystackFailureStatuses] }, verifiedAt: { not: null },
-      },
+      where: isConfirmedFailedRetry
+        ? {
+          id: row.id, companyId, periodId, provider: "PAYSTACK_COMPANY", status: "FAILED",
+          providerStatus: { in: [...finalPaystackFailureStatuses] }, verifiedAt: { not: null },
+        }
+        : { id: row.id, companyId, periodId, status: "PENDING", provider: null, externalReference: null },
       data: {
         fundingRoute: "DIRECT_PROVIDER",
+        method: "PAYSTACK_COMPANY_DIRECT",
+        provider: "PAYSTACK_COMPANY",
         status: "PROCESSING",
         providerStatus: "SUBMITTING_SINGLE",
         externalReference: reference,
@@ -739,7 +807,7 @@ export async function submitSinglePayrollTransfer(companyId, periodId, disbursem
       },
     });
   }, { isolationLevel: "Serializable" });
-  if (claim.count !== 1) throw new AppError("This failed salary is already being retried or its status changed. Refresh the payroll register before trying again.", 409, { code: "PAYSTACK_SINGLE_RETRY_ALREADY_CLAIMED" });
+  if (claim.count !== 1) throw new AppError("This salary is already being submitted or its status changed. Refresh the payroll register before trying again.", 409, { code: "PAYSTACK_SINGLE_RETRY_ALREADY_CLAIMED" });
 
   let response;
   try {
@@ -768,7 +836,7 @@ export async function submitSinglePayrollTransfer(companyId, periodId, disbursem
     data: {
       status: "PROCESSING", providerStatus: storedProviderStatus,
       providerTransferId: data?.transfer_code ? String(data.transfer_code) : (data?.id ? String(data.id) : null),
-      providerResponse: { ...data, _emsSingleTransfer: true, ...audit, status: storedProviderStatus },
+      providerResponse: { ...data, _emsSingleTransfer: true, ...audit, paidFromUnsubmittedPendingRow: isUnsubmittedPendingRow, status: storedProviderStatus },
       failureReason: null,
     },
   });
