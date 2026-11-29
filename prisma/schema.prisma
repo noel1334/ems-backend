@@ -1919,6 +1919,9 @@ model CompanyPaystackConnection {
   lastFundingCheckAt     DateTime?
   lastSettlementCheckAt  DateTime?
   lastSettlementSnapshot Json?
+  transferEligibilityStatus String   @default("UNKNOWN")
+  transferEligibilityMessage String?
+  transferEligibilityCheckedAt DateTime?
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
   company                Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)

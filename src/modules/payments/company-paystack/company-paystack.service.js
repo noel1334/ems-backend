@@ -5,7 +5,7 @@ import AppError from "../../../common/errors/AppError.js";
 import { claimPayrollFundingRoute } from "../../payroll/payroll.funding-route.service.js";
 import { encryptCompanyPaystackSecret, decryptCompanyPaystackSecret } from "./company-paystack.crypto.js";
 import { companyPaystackEndpoints } from "./company-paystack.client.js";
-import { canSubmitPaystackPreview, explainPaystackAccountError, isPaystackSandboxResolveLimitError, isPaystackSinglePaymentSafeForPendingDisbursement, isDefinitivePaystackTransferRejection, isSkippablePaystackAccountError, partitionPaystackEmployees, preparePaystackRecipients, recipientFailureSummary, shouldResolvePaystackAccounts } from "./company-paystack.utils.js";
+import { canSubmitPaystackPreview, explainPaystackAccountError, isPaystackSandboxResolveLimitError, isPaystackSinglePaymentSafeForPendingDisbursement, isDefinitivePaystackTransferRejection, isSkippablePaystackAccountError, partitionPaystackEmployees, preparePaystackRecipients, recipientFailureSummary, shouldResolvePaystackAccounts, classifyPaystackTransferCapability } from "./company-paystack.utils.js";
 import { estimatePaystackTransferFee } from "../../payroll/payroll.payout.config.js";
 
 const asText = (value) => String(value ?? "").trim();
@@ -41,7 +41,7 @@ function namesCompatible(savedName, providerName) {
   const shorter = saved.length <= resolved.length ? saved : resolved; const longer = saved.length <= resolved.length ? resolved : saved;
   return shorter.length >= 2 && shorter.every((token) => longer.includes(token));
 }
-const safeConnection = (row) => row ? ({ connected: true, environment: row.environment, isActive: row.isActive, lastTestedAt: row.lastTestedAt, lastKnownBalance: row.lastKnownBalance == null ? null : String(row.lastKnownBalance), maskedKey: `••••${row.keyLast4 || ""}`, updatedAt: row.updatedAt }) : ({ connected: false });
+const safeConnection = (row) => row ? ({ connected: true, environment: row.environment, isActive: row.isActive, lastTestedAt: row.lastTestedAt, lastKnownBalance: row.lastKnownBalance == null ? null : String(row.lastKnownBalance), maskedKey: `••••${row.keyLast4 || ""}`, transferEligibilityStatus: row.transferEligibilityStatus || "UNKNOWN", transferEligibilityMessage: row.transferEligibilityMessage || null, transferEligibilityCheckedAt: row.transferEligibilityCheckedAt || null, webhookPath: "/api/v1/payments/webhooks/paystack", updatedAt: row.updatedAt }) : ({ connected: false });
 
 export async function getConnection(companyId) {
   return safeConnection(await prisma.companyPaystackConnection.findUnique({ where: { companyId } }));
@@ -75,7 +75,7 @@ export async function saveConnection(companyId, rawKey) {
   const environment = environmentOf(key);
   if (!environment || !/^sk_(test|live)_[A-Za-z0-9]+$/.test(key)) throw new AppError("Enter a valid Paystack secret key beginning with sk_test_ or sk_live_. Do not enter a public key.", 400, { code: "PAYSTACK_SECRET_KEY_INVALID" });
   await assertNoUnresolvedPaystackOperations(companyId);
-  const data = { secretKeyCiphertext: encryptCompanyPaystackSecret(key), environment, keyLast4: key.slice(-4), isActive: true };
+  const data = { secretKeyCiphertext: encryptCompanyPaystackSecret(key), environment, keyLast4: key.slice(-4), isActive: true, transferEligibilityStatus: "UNKNOWN", transferEligibilityMessage: null, transferEligibilityCheckedAt: null };
   const row = await prisma.companyPaystackConnection.upsert({ where: { companyId }, create: { companyId, ...data }, update: data });
   return safeConnection(row);
 }
@@ -103,7 +103,24 @@ export async function testConnection(companyId) {
   const connection = await requiredConnection(companyId);
   const balance = balanceDetails(await companyPaystackEndpoints.balance(connection));
   await prisma.companyPaystackConnection.update({ where: { companyId }, data: { lastTestedAt: new Date(), lastKnownBalance: new Decimal(balance.balance).toDecimalPlaces(2) } });
-  return { connected: true, environment: connection.environment, balance: balance.balance, currency: "NGN", balanceKobo: balance.balanceKobo, source: "COMPANY_PAYSTACK_BALANCE" };
+  return { connected: true, environment: connection.environment, balance: balance.balance, currency: "NGN", balanceKobo: balance.balanceKobo, source: "COMPANY_PAYSTACK_BALANCE", transferEligibilityStatus: connection.transferEligibilityStatus || "UNKNOWN", transferEligibilityMessage: connection.transferEligibilityMessage || "Balance access is verified; transfer permission has not yet been confirmed by a transfer request." };
+}
+
+async function recordTransferCapabilityFailure(companyId, error) {
+  const capability = classifyPaystackTransferCapability(error);
+  if (!capability) return null;
+  await prisma.companyPaystackConnection.updateMany({
+    where: { companyId },
+    data: { transferEligibilityStatus: capability.status, transferEligibilityMessage: capability.message, transferEligibilityCheckedAt: new Date() },
+  });
+  return capability;
+}
+
+async function recordTransferCapabilitySuccess(companyId, environment) {
+  await prisma.companyPaystackConnection.updateMany({
+    where: { companyId },
+    data: { transferEligibilityStatus: environment === "live" ? "AVAILABLE" : "TEST_ACCEPTED", transferEligibilityMessage: environment === "live" ? "Paystack accepted a LIVE transfer request. Continue to reconcile its final status." : "Paystack accepted a TEST-mode transfer request. This does not establish LIVE transfer eligibility.", transferEligibilityCheckedAt: new Date() },
+  });
 }
 
 export async function getSettlementStatus(companyId, options = {}) {
@@ -486,7 +503,10 @@ export async function submitPayroll(companyId, periodId, userId, previewFingerpr
         await tx.companyPaystackBatch.update({ where: { id: batch.id }, data: { providerResponse: { ...skippedMetadata, transfersInitiated: false, _emsTransactionMap: referenceMap, reference: item.reference } } });
       }, { isolationLevel: "Serializable" });
       await prisma.companyPaystackBatch.update({ where: { id: batch.id }, data: { providerResponse: { ...skippedMetadata, transfersInitiated: true, _emsTransactionMap: referenceMap, reference: item.reference } } });
-      const result = await companyPaystackEndpoints.initiateSingle(connection, { source: "balance", amount: item.amountKobo, recipient: item.recipientCode, reference: item.reference, reason: `EMS salary ${periodId}`.slice(0, 100), currency: "NGN" });
+      let result;
+      try { result = await companyPaystackEndpoints.initiateSingle(connection, { source: "balance", amount: item.amountKobo, recipient: item.recipientCode, reference: item.reference, reason: `EMS salary ${periodId}`.slice(0, 100), currency: "NGN" }); }
+      catch (error) { await recordTransferCapabilityFailure(companyId, error); throw error; }
+      await recordTransferCapabilitySuccess(companyId, connection.environment);
       const data = result.data || {};
       await updateDisbursement({ id: item.disbursementId }, data, item.reference, connection.environment, false);
       const status = paystackStatus(data);
@@ -540,7 +560,10 @@ export async function submitPayroll(companyId, periodId, userId, previewFingerpr
         // the batch is treated as uncertain and reconciled rather than resubmitted.
         await prisma.companyPaystackBatch.update({ where: { id: batch.id }, data: { providerResponse: { ...skippedMetadata, transfersInitiated: true, _emsTransactionMap: transactionMap, chunks: chunkResults } } });
         const transfers = chunk.map((item) => ({ amount: item.amountKobo, recipient: item.recipientCode, reference: item.reference, reason: `EMS salary ${periodId}`.slice(0, 100) }));
-        const result = await companyPaystackEndpoints.initiateBulk(connection, { source: "balance", currency: "NGN", transfers });
+        let result;
+        try { result = await companyPaystackEndpoints.initiateBulk(connection, { source: "balance", currency: "NGN", transfers }); }
+        catch (error) { await recordTransferCapabilityFailure(companyId, error); throw error; }
+        await recordTransferCapabilitySuccess(companyId, connection.environment);
         const returned = Array.isArray(result.data) ? result.data : Array.isArray(result.data?.transfers) ? result.data.transfers : [];
         if (returned.length !== chunk.length) throw new AppError("Paystack accepted a response that could not be matched to every employee in this batch. The batch is locked for reconciliation; do not submit it again.", 502, { code: "PAYSTACK_RESPONSE_MAPPING_INCOMPLETE" });
         for (const item of chunk) {
@@ -830,7 +853,9 @@ export async function submitSinglePayrollTransfer(companyId, periodId, disbursem
       source: "balance", amount: amountKobo, recipient: recipientCode, reference,
       reason: `EMS salary - ${employeeName(employee)}`.slice(0, 100), currency: "NGN",
     });
+    await recordTransferCapabilitySuccess(companyId, connection.environment);
   } catch (error) {
+    await recordTransferCapabilityFailure(companyId, error);
     const providerMessage = String(error?.details?.providerMessage || error?.message || "Unknown provider error").trim().slice(0, 500);
     const providerCode = String(error?.code || error?.details?.code || "PAYSTACK_TRANSFER_REQUEST_FAILED").slice(0, 120);
 

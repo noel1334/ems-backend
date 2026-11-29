@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   canSubmitPaystackPreview,
+  classifyPaystackTransferCapability,
   explainPaystackAccountError,
   isPaystackSandboxResolveLimitError,
   isDefinitivePaystackTransferRejection,
@@ -218,5 +219,16 @@ describe("company Paystack account validation", () => {
     }, { code: "PAYSTACK_COMPANY_REQUEST_FAILED", message: "Cannot resolve account" });
     expect(result).toMatchObject({ employee: "Jane Employee", bankName: "Access Bank", bankCode: "044", accountNumberLast4: "1234" });
     expect(JSON.stringify(result)).not.toContain("0123456789");
+  });
+});
+
+
+describe("company Paystack transfer eligibility diagnostics", () => {
+  it("identifies Paystack Starter Business transfer restrictions", () => {
+    expect(classifyPaystackTransferCapability({ details: { providerMessage: "You cannot initiate third party payouts as a starter business" } })).toMatchObject({ status: "RESTRICTED", code: "PAYSTACK_STARTER_BUSINESS_TRANSFER_RESTRICTED" });
+  });
+
+  it("does not mistake an unrelated provider error for a Starter Business restriction", () => {
+    expect(classifyPaystackTransferCapability({ message: "Insufficient balance" })).toBeNull();
   });
 });

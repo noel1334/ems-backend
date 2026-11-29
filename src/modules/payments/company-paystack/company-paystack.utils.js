@@ -177,3 +177,20 @@ export function recipientFailureSummary(row, error) {
     message,
   };
 }
+
+
+/** Detect the explicit Paystack Starter Business transfer restriction.
+ * A successful balance read is not evidence that transfers are enabled.
+ */
+export function classifyPaystackTransferCapability(error) {
+  const message = String(error?.details?.providerMessage || error?.message || "").trim();
+  const normalized = message.toLowerCase();
+  if (/starter business/.test(normalized) && /(third.party payout|transfer|payout)/.test(normalized)) {
+    return {
+      status: "RESTRICTED",
+      code: "PAYSTACK_STARTER_BUSINESS_TRANSFER_RESTRICTED",
+      message: "Paystack has restricted transfers on this account because it is registered as a Starter Business. A successful balance check does not remove this restriction. The account holder must ask Paystack about Registered Business eligibility or connect an eligible company account.",
+    };
+  }
+  return null;
+}
