@@ -12,6 +12,14 @@ export const initializeFundingSchema = z.object({
   callbackUrl: z.string().url().optional(),
   idempotencyKey: z.string().trim().min(8).max(128).optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
+}).superRefine((value, ctx) => {
+  if (value.fundingDestination === "EXTERNAL_PROVIDER_PAYOUT" && value.provider === "PAYSTACK") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["fundingDestination"],
+      message: "Paystack Transfer Balance must be funded through the Paystack Dashboard Top-up flow or an activated PT account. A normal Paystack checkout charge is not a verified transfer-balance top-up. Registered Business status is required.",
+    });
+  }
 });
 
 export const verifyFundingSchema = z.object({ reference: z.string().trim().min(3).max(150), transactionId: z.union([z.string(), z.number()]).optional().transform((value) => value == null ? undefined : String(value)) });

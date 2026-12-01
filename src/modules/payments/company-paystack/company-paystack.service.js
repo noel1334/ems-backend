@@ -186,7 +186,11 @@ export async function getSettlementStatus(companyId, options = {}) {
     },
     manualTopUp: {
       required: balance.balance <= 0,
-      instructions: "Fund the company's Paystack account through the Paystack Dashboard or the funding method enabled on that account. Refresh this endpoint after the funds become available.",
+      method: "PAYSTACK_DASHBOARD_TOPUP_OR_PT_ACCOUNT",
+      dashboardUrl: "https://dashboard.paystack.com/",
+      requiresRegisteredBusiness: true,
+      apiInitiatedByEms: false,
+      instructions: "Paystack Transfer Balance top-ups are available to Registered Businesses. Open the Paystack Dashboard, use Home or Balance → Top-up and complete Paystack Checkout. If the business has an activated PT account, a bank transfer to that PT account automatically tops up the Paystack balance. A regular EMS/Paystack charge checkout must not be represented as a transfer-balance top-up. Refresh this live balance after Paystack confirms the top-up.",
     },
     note: "Paystack settlement history reports settlement activity. The live NGN /balance response is authoritative for transfer readiness; a settlement record does not itself prove funds are currently available for payroll.",
   };

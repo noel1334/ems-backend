@@ -55,6 +55,12 @@ describe("company wallet funding validation", () => {
     expect(initializeFundingSchema.safeParse({ ...input, fundingDestination: "PLATFORM_ACCOUNT" }).success).toBe(false);
   });
 
+  it("rejects using a regular Paystack charge checkout as a provider payout-balance top-up", () => {
+    const input = { amount: 50000, email: "finance@example.com", provider: "PAYSTACK", fundingDestination: "EXTERNAL_PROVIDER_PAYOUT" };
+    expect(initializePaymentSchema.safeParse(input).success).toBe(false);
+    expect(initializeFundingSchema.safeParse(input).success).toBe(false);
+  });
+
   it("defaults the internal salary destination to Paystack for older funding clients", () => {
     const result = initializePaymentSchema.parse({
       amount: 1000,

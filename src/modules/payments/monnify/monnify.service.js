@@ -230,7 +230,18 @@ export async function getSettlementStatus(companyId, reference = null) {
     },
     manualTopUp: {
       required: available <= 0,
-      instructions: "Use the Monnify Dashboard's Get Settled Now option where eligible, or fund the connected disbursement wallet through Monnify-supported methods. EMS cannot force a settlement or fabricate provider funds.",
+      dashboardUrl: "https://app.monnify.com/",
+      settlementDestination: "WALLET",
+      expressSettlement: {
+        available: true,
+        access: "DASHBOARD_ONLY",
+        minimumAmount: 5000,
+        maximumAmount: null,
+        dailyRequestLimit: 3,
+        fee: 0,
+        destination: "WALLET",
+      },
+      instructions: "To fund this Monnify disbursement wallet from collections, configure the exact Monnify contract used by this EMS connection with Settlement destination = Wallet (not Bank Account). Eligible collections then settle to the Monnify wallet on the provider settlement cycle. For eligible pending settlements, open the Monnify Dashboard and choose Get Settled Now → Wallet; Express Settlement is Dashboard-only, has a NGN 5,000 minimum and allows up to 3 requests per day. If funds were settled to an external bank account, they will not increase this wallet; use only a separate funding method confirmed by Monnify. EMS cannot trigger Express Settlement through the API or create provider funds.",
     },
     note: "Monnify collection settlements and the disbursement wallet are distinct. The live available wallet balance—not the EMS internal wallet or Monnify ledger balance—is authoritative for payroll readiness.",
   };

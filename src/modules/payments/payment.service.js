@@ -268,8 +268,11 @@ export const initializePayment = async (companyId, input) => {
   }
   let salaryAccount = String(input.salaryAccount || "PAYSTACK").trim().toUpperCase();
   if (fundingDestination === "EXTERNAL_PROVIDER_PAYOUT") {
-    if (![PAYMENT_PROVIDER.PAYSTACK, PAYMENT_PROVIDER.MONNIFY].includes(input.provider)) {
-      throw new AppError("External payout-account funding is available only through the same company's Paystack or Monnify connection. Flutterwave checkout cannot be assumed to fund either disbursement wallet.", 400, { code: "EXTERNAL_PROVIDER_FUNDING_PROVIDER_UNSUPPORTED" });
+    if (input.provider === PAYMENT_PROVIDER.PAYSTACK) {
+      throw new AppError("EMS cannot top up Paystack Transfer Balance through a normal charge checkout. Use the company's Paystack Dashboard → Home/Balance → Top-up, or transfer to its activated Paystack PT account. Paystack requires Registered Business status for Transfers and top-ups.", 409, { code: "PAYSTACK_TRANSFER_BALANCE_TOPUP_DASHBOARD_REQUIRED" });
+    }
+    if (input.provider !== PAYMENT_PROVIDER.MONNIFY) {
+      throw new AppError("External payout-account checkout funding is supported only for the company's connected Monnify account. Flutterwave collection and EMS internal-wallet funding remain separate.", 400, { code: "EXTERNAL_PROVIDER_FUNDING_PROVIDER_UNSUPPORTED" });
     }
     salaryAccount = input.provider;
   }
