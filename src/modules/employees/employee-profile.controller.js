@@ -27,6 +27,7 @@ import {
     getDocumentUrlService,
     uploadDocumentService,
     deleteDocumentService,
+    getProfilePhotoUrlService,
     updateProfilePhotoService
 } from "./employee-profile.service.js";
 
@@ -356,4 +357,14 @@ export const updateProfilePhoto =
                 "Employee profile photo updated successfully",
             data: result
         });
+    });
+
+export const getProfilePhotoUrl =
+    asyncHandler(async (req, res) => {
+        const result = await getProfilePhotoUrlService({
+            employeeId: req.params.id,
+            companyId: req.tenant.id,
+            storage: storageProvider,
+        });
+        return res.status(200).json({ success: true, data: result });
     });

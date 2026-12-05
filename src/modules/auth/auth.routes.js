@@ -2,6 +2,8 @@ import { Router } from "express";
 import {
     authHealth,
     getCurrentUser,
+    getMyAvatar,
+    updateMyAvatar,
     login,
     logout,
     logoutAllSessions,
@@ -10,6 +12,7 @@ import {
 } from "./auth.controller.js";
 import { authMiddleware } from "../../middleware/auth.middleware.js";
 import { authRateLimit } from "../../middleware/rate-limit.middleware.js";
+import { uploadSingle } from "../../middleware/upload.middleware.js";
 
 const router = Router();
 
@@ -59,5 +62,9 @@ router.get(
     authMiddleware,
     getCurrentUser
 );
+
+router.get("/me/avatar", authMiddleware, getMyAvatar);
+router.post("/me/avatar", authMiddleware, uploadSingle("photo"), updateMyAvatar);
+
 
 export default router;

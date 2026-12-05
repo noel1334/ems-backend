@@ -32,8 +32,9 @@ const storagePath = ({ companyId, employeeId, category, originalName }) => {
   return `${companyId}/${employeeId}/${category}/${crypto.randomUUID()}${ext}`;
 };
 
-const bucketFor = (category) =>
-  category === "profile-photo" ? env.SUPABASE_PHOTO_BUCKET : env.SUPABASE_DOCUMENT_BUCKET;
+// Keep all employee files in the single private bucket configured for this EMS project.
+// The path still separates categories: <company>/<employee>/profile-photo/...
+const bucketFor = (_category) => env.SUPABASE_DOCUMENT_BUCKET;
 
 export const supabaseStorage = {
   async upload(file, { companyId, employeeId, category = "document" } = {}) {

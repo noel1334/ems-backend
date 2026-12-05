@@ -667,79 +667,53 @@ export const deleteDocumentService =
         }
     };
 
-export const updateProfilePhotoService =
-    async ({
-        employeeId,
-        companyId,
-        file,
-        storage
-    }) => {
-        await requireEmployee(
-            employeeId,
-            companyId
-        );
-
-        if (!file) {
-            throw new AppError(
-                "Profile photo is required",
-                400,
-                "FILE_REQUIRED"
-            );
-        }
-        if (!["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) {
-            throw new AppError("Profile photos must be JPG, PNG or WEBP images", 415, "UNSUPPORTED_PROFILE_PHOTO_TYPE");
-        }
-        if (!validateUploadedFileContent(file)) {
-            throw new AppError("Uploaded file content does not match its declared type", 400, "INVALID_FILE_CONTENT");
-        }
-
-        const uploaded =
-            await storage.upload(file, { companyId, employeeId, category: "profile-photo" });
-
-        try {
-            const employee =
-                await findEmployee(
-                    employeeId,
-                    companyId
-                );
-
-            if (
-                employee.profilePhotoKey
-            ) {
-                await storage.delete(
-                    employee.profilePhotoKey
-                );
-            }
-
-            const result =
-                await updateEmployeePhoto(
-                    employeeId,
-                    companyId,
-                    {
-                        profilePhotoUrl:
-                            uploaded.fileUrl,
-                        profilePhotoKey:
-                            uploaded.storageKey
-                    }
-                );
-
-            if (result.count === 0) {
-                throw new AppError(
-                    "Employee could not be updated",
-                    404,
-                    "EMPLOYEE_NOT_FOUND"
-                );
-            }
-
-            return {
-                profilePhotoUrl: await accessUrl(storage, uploaded.storageKey),
-                profilePhotoKey: uploaded.storageKey,
-            };
-        } catch (error) {
-            await storage.delete(
-                uploaded.storageKey
-            );
-
-            throw error;
-        }
+export const getProfilePhotoUrlService = async ({ employeeId, companyId, storage }) => {
+    const employee = await requireEmployee(employeeId, companyId);
+    if (employee.profilePhotoKey) {
+        return { avatarUrl: await accessUrl(storage, employee.profilePhotoKey) };
+    }
+    const legacyUrl = employee.profilePhotoUrl;
+    return {
+        avatarUrl: typeof legacyUrl === "string" && /^https?:\/\//i.test(legacyUrl)
+            ? legacyUrl
+            : null,
     };
+};
+
+export const updateProfilePhotoService = async ({ employeeId, companyId, file, storage }) => {
+    const employee = await requireEmployee(employeeId, companyId);
+
+    if (!file) {
+        throw new AppError("Profile photo is required", 400, "FILE_REQUIRED");
+    }
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) {
+        throw new AppError("Profile photos must be JPG, PNG or WEBP images", 415, "UNSUPPORTED_PROFILE_PHOTO_TYPE");
+    }
+    if (!validateUploadedFileContent(file)) {
+        throw new AppError("Uploaded file content does not match its declared type", 400, "INVALID_FILE_CONTENT");
+    }
+
+    const uploaded = await storage.upload(file, { companyId, employeeId, category: "profile-photo" });
+    try {
+        const result = await updateEmployeePhoto(employeeId, companyId, {
+            profilePhotoUrl: uploaded.fileUrl,
+            profilePhotoKey: uploaded.storageKey,
+        });
+        if (result.count === 0) {
+            throw new AppError("Employee could not be updated", 404, "EMPLOYEE_NOT_FOUND");
+        }
+
+        // Delete the previous object only after the database points to the new one.
+        if (employee.profilePhotoKey && employee.profilePhotoKey !== uploaded.storageKey) {
+            try { await storage.delete(employee.profilePhotoKey); } catch { /* Keep the new photo active if old-object cleanup fails. */ }
+        }
+
+        return {
+            avatarUrl: await accessUrl(storage, uploaded.storageKey),
+            profilePhotoKey: uploaded.storageKey,
+        };
+    } catch (error) {
+        try { await storage.delete(uploaded.storageKey); } catch { /* Preserve the original upload/update error. */ }
+        throw error;
+    }
+};

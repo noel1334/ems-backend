@@ -17,6 +17,7 @@ import {
     getDocumentUrl,
     uploadDocument,
     deleteDocument,
+    getProfilePhotoUrl,
     updateProfilePhoto
 } from "./employee-profile.controller.js";
 
@@ -213,6 +214,12 @@ router.delete(
         "UPDATE"
     ),
     deleteDocument
+);
+
+router.get(
+    "/:id/profile-photo/url",
+    requirePermission("employees", "employee-profile", "READ"),
+    getProfilePhotoUrl
 );
 
 router.post(

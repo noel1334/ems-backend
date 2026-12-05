@@ -24,6 +24,8 @@ import {
     mapSession,
     mapUser
 } from "./auth.mapper.js";
+import { getMyAvatarService, updateMyAvatarService } from "./auth.avatar.service.js";
+import { storageProvider } from "../../common/storage/storage.service.js";
 
 const setAuthenticationCookies = (
     res,
@@ -305,3 +307,14 @@ export const resetPassword = async (req, res) => { const parsed = passwordResetS
 export const changePassword = async (req, res) => { const parsed = changePasswordSchema.parse(req.body); const data = await changePasswordService({ userId: req.user.userId, ...parsed, ipAddress: req.ip, userAgent: req.get("user-agent") }); return res.json({ success: true, data }); };
 export const requestEmailVerification = async (req, res) => res.json({ success: true, data: await requestEmailVerificationService({ userId: req.user.userId, ipAddress: req.ip, userAgent: req.get("user-agent") }) });
 export const verifyEmail = async (req, res) => { const parsed = verifyEmailSchema.parse(req.body); return res.json({ success: true, data: await verifyEmailService(parsed) }); };
+
+
+export const getMyAvatar = async (req, res) => {
+    const data = await getMyAvatarService({ userId: req.user.userId, storage: storageProvider });
+    return res.status(200).json({ success: true, data });
+};
+
+export const updateMyAvatar = async (req, res) => {
+    const data = await updateMyAvatarService({ userId: req.user.userId, file: req.file, storage: storageProvider });
+    return res.status(200).json({ success: true, message: "Profile photo updated successfully", data });
+};

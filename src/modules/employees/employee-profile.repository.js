@@ -24,4 +24,13 @@ export const createDocument = (data, db = prisma) => db.employeeDocument.create(
 export const findDocument = (id, employeeId, db = prisma) => db.employeeDocument.findFirst({ where: { id, employeeId } });
 export const listDocuments = (employeeId, db = prisma) => db.employeeDocument.findMany({ where: { employeeId, isActive: true }, orderBy: { uploadedAt: "desc" } });
 export const deleteDocument = (id, employeeId, db = prisma) => db.employeeDocument.deleteMany({ where: { id, employeeId } });
-export const updateEmployeePhoto = (employeeId, companyId, data, db = prisma) => db.employee.updateMany({ where: { id: employeeId, companyId }, data });
+export const updateEmployeePhoto = (employeeId, companyId, data, db = prisma) => db.$transaction(async (tx) => {
+  const result = await tx.employee.updateMany({ where: { id: employeeId, companyId }, data });
+  if (result.count > 0) {
+    await tx.user.updateMany({
+      where: { employeeId, companyId },
+      data: { avatarUrl: data.profilePhotoKey },
+    });
+  }
+  return result;
+});
