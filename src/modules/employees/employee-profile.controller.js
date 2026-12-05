@@ -24,6 +24,7 @@ import {
     updateExperienceService,
     deleteExperienceService,
     listDocumentsService,
+    getDocumentUrlService,
     uploadDocumentService,
     deleteDocumentService,
     updateProfilePhotoService
@@ -278,6 +279,22 @@ export const listDocuments =
             success: true,
             message:
                 "Employee documents retrieved successfully",
+            data: result
+        });
+    });
+
+export const getDocumentUrl =
+    asyncHandler(async (req, res) => {
+        const result = await getDocumentUrlService({
+            employeeId: req.params.id,
+            companyId: req.tenant.id,
+            documentId: req.params.documentId,
+            storage: storageProvider
+        });
+
+        return res.status(200).json({
+            success: true,
+            message: "Employee document access URL generated successfully",
             data: result
         });
     });

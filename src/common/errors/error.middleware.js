@@ -71,6 +71,16 @@ export const errorHandler = (error, req, res, next) => {
     statusCode = 400;
     message = "Invalid database request";
     code = "DATABASE_VALIDATION_ERROR";
+  } else if (error?.name === "MulterError") {
+    if (error.code === "LIMIT_FILE_SIZE") {
+      statusCode = 413;
+      message = `File is too large. Maximum upload size is ${Math.floor(env.MAX_FILE_SIZE / (1024 * 1024))} MB.`;
+      code = "FILE_TOO_LARGE";
+    } else {
+      statusCode = 400;
+      message = "The uploaded file could not be accepted. Check the file field and try again.";
+      code = "FILE_UPLOAD_INVALID";
+    }
   } else if (error instanceof SyntaxError && error.status === 400) {
     statusCode = 400;
     message = "Invalid JSON payload";

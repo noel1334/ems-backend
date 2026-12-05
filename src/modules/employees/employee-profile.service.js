@@ -559,6 +559,19 @@ export const listDocumentsService =
         );
     };
 
+export const getDocumentUrlService =
+    async ({ employeeId, companyId, documentId, storage }) => {
+        await requireEmployee(employeeId, companyId);
+        const document = await findDocument(documentId, employeeId);
+        if (!document || !document.isActive) {
+            throw new AppError("Document not found", 404, "DOCUMENT_NOT_FOUND");
+        }
+        if (!document.storageKey) {
+            throw new AppError("This document has no stored file. Upload it again.", 404, "DOCUMENT_FILE_NOT_AVAILABLE");
+        }
+        return { fileUrl: await accessUrl(storage, document.storageKey) };
+    };
+
 export const uploadDocumentService =
     async ({
         employeeId,
@@ -672,6 +685,9 @@ export const updateProfilePhotoService =
                 400,
                 "FILE_REQUIRED"
             );
+        }
+        if (!["image/jpeg", "image/png", "image/webp"].includes(file.mimetype)) {
+            throw new AppError("Profile photos must be JPG, PNG or WEBP images", 415, "UNSUPPORTED_PROFILE_PHOTO_TYPE");
         }
         if (!validateUploadedFileContent(file)) {
             throw new AppError("Uploaded file content does not match its declared type", 400, "INVALID_FILE_CONTENT");

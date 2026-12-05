@@ -14,6 +14,7 @@ import {
     updateExperience,
     deleteExperience,
     listDocuments,
+    getDocumentUrl,
     uploadDocument,
     deleteDocument,
     updateProfilePhoto
@@ -181,6 +182,16 @@ router.get(
         "READ"
     ),
     listDocuments
+);
+
+router.get(
+    "/:id/documents/:documentId/url",
+    requirePermission(
+        "employees",
+        "employee-profile",
+        "READ"
+    ),
+    getDocumentUrl
 );
 
 router.post(
