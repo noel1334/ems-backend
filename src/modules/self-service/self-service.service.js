@@ -61,10 +61,19 @@ export const getMyAttendance = async ({ userId, companyId, from, to, page = 1, l
   const where = { companyId, employeeId, attendanceDate: range(from, to) };
   const take = Math.min(Math.max(Number(limit) || 31, 1), 100);
   const skip = (Math.max(Number(page) || 1, 1) - 1) * take;
-  const [items, total] = await prisma.$transaction([
+  const [records, total] = await prisma.$transaction([
+    // Attendance has shiftId but deliberately has no Prisma relation to Shift.
+    // Load the employee's assigned shift labels separately instead of issuing
+    // an invalid include that causes the entire self-service request to fail.
     prisma.attendance.findMany({ where, orderBy: { attendanceDate: "desc" }, skip, take, include: { breaks: { orderBy: { breakStartAt: "asc" } } } }),
     prisma.attendance.count({ where }),
   ]);
+  const shiftIds = [...new Set(records.map((record) => record.shiftId).filter(Boolean))];
+  const shifts = shiftIds.length
+    ? await prisma.shift.findMany({ where: { companyId, id: { in: shiftIds } }, select: { id: true, name: true, code: true, startTime: true, endTime: true, isOvernight: true } })
+    : [];
+  const shiftById = new Map(shifts.map((shift) => [shift.id, shift]));
+  const items = records.map((record) => ({ ...record, shift: record.shiftId ? shiftById.get(record.shiftId) ?? null : null }));
   return { items, pagination: { page: Math.floor(skip / take) + 1, limit: take, total, pages: Math.ceil(total / take) } };
 };
 

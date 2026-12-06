@@ -72,9 +72,17 @@ export const getOverview = async ({ companyId, userId, date }) => {
   }
   if (access.wallet) { keys.push("wallet"); jobs.push(prisma.wallet.findUnique({ where: { companyId }, select: { balance: true, currency: true } })); }
   if (access.payments) { keys.push("payments"); jobs.push(prisma.payment.count({ where: { companyId, status: "PENDING" } })); }
-  const values = await Promise.all(jobs);
-  values.forEach((value, index) => {
+  // Keep dashboard sections independent: a schema/data issue in one optional
+  // section must not blank every other section the role is allowed to read.
+  const settled = await Promise.allSettled(jobs);
+  result.sectionErrors = {};
+  settled.forEach((outcome, index) => {
     const key = keys[index];
+    if (outcome.status === "rejected") {
+      result.sectionErrors[key] = outcome.reason?.message || "This dashboard section could not be loaded.";
+      return;
+    }
+    const value = outcome.value;
     if (key === "employees") result.employees = { active: value };
     else if (key === "departments") result.departments = value;
     else if (key === "attendance") {
