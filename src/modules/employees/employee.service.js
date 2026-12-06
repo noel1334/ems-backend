@@ -246,10 +246,12 @@ export const getEmployeeService = async ({
 
 export const listEmployeesService = async ({
     companyId,
+    employeeId,
     query
 }) => {
     const result = await listEmployees({
         companyId,
+        employeeId,
         ...query
     });
 

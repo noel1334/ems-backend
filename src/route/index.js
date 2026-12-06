@@ -114,8 +114,10 @@ router.use("/designations", designationRoutes);
 
 
 router.use("/employees/bank-directory", employeeBankDirectoryRoutes);
-router.use("/employees", employeeRoutes);
+// Specific profile and bank-directory paths must be registered before the
+// generic /employees/:id route so "bank-directory" is not mistaken for an ID.
 router.use("/employees", employeeProfileRoutes);
+router.use("/employees", employeeRoutes);
 
 /*
 |--------------------------------------------------------------------------

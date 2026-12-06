@@ -21,5 +21,6 @@ router.get("/locations",requirePermission("inventory","locations","READ"),c.loca
 router.post("/locations",requirePermission("inventory","locations","CREATE"),c.createLocation);
 router.get("/suppliers",requirePermission("inventory","suppliers","READ"),c.suppliers);
 router.post("/suppliers",requirePermission("inventory","suppliers","CREATE"),c.createSupplier);
-router.get("/me/transactions",requirePermission("inventory","transactions","READ"),c.employeeTransactions);
+router.get("/employees",requirePermission("inventory","transactions","CREATE"),c.employeeOptions);
+router.get("/me/transactions",requirePermission("self","self","READ"),c.employeeTransactions);
 export default router;

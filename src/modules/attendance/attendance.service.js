@@ -1563,3 +1563,16 @@ export const getAttendanceReport = async ({
         records,
     };
 };
+
+
+// Minimal employee names for attendance screens. This is not a general employee directory.
+export const listAttendanceEmployeeOptions = async ({ companyId, page = 1, limit = 100 }) => {
+    const safePage = Math.max(1, Number(page) || 1);
+    const safeLimit = Math.min(500, Math.max(1, Number(limit) || 100));
+    const where = { companyId, employmentStatus: "ACTIVE" };
+    const [items, total] = await prisma.$transaction([
+        prisma.employee.findMany({ where, select: { id: true, employeeNumber: true, firstName: true, lastName: true, employmentStatus: true }, orderBy: [{ firstName: "asc" }, { lastName: "asc" }], skip: (safePage - 1) * safeLimit, take: safeLimit }),
+        prisma.employee.count({ where }),
+    ]);
+    return { items, page: safePage, limit: safeLimit, total, totalPages: Math.ceil(total / safeLimit) };
+};

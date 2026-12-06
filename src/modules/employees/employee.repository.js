@@ -118,6 +118,7 @@ export const findManagerById = async (
 
 export const listEmployees = async ({
     companyId,
+    employeeId,
     page,
     limit,
     search,
@@ -129,7 +130,8 @@ export const listEmployees = async ({
     const skip = (page - 1) * limit;
 
     const where = {
-        companyId
+        companyId,
+        ...(employeeId ? { id: employeeId } : {}),
     };
 
     if (departmentId) {

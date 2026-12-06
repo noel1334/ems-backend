@@ -21,3 +21,5 @@ export const createSupplier=asyncHandler(async(req,res)=>res.status(201).json({s
 export const employeeTransactions=asyncHandler(async(req,res)=>res.json({success:true,data:{items:await service.listEmployeeTransactions(req.user.companyId,req.user.employeeId)}}));
 
 export const cancel=asyncHandler(async(req,res)=>res.json({success:true,data:await service.cancelTransaction(req.user.companyId,req.user.userId,req.params.id,{ipAddress:req.ip,userAgent:req.get("user-agent")})}));
+
+export const employeeOptions=asyncHandler(async(req,res)=>res.json({success:true,data:{items:await service.listEmployeesForInventory(req.user.companyId)}}));

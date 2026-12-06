@@ -26,6 +26,9 @@ export const initializeBalance = asyncHandler(async (req, res) =>
 export const adjustBalance = asyncHandler(async (req, res) =>
   ok(res, await service.adjustBalance(req))
 );
+export const employeeOptions = asyncHandler(async (req, res) =>
+  ok(res, { items: await service.listEmployeeOptions(req) })
+);
 export const listRequests = asyncHandler(async (req, res) =>
   ok(res, await service.listRequests(req))
 );

@@ -15,6 +15,7 @@ import {
     approveAttendance,
     generateEmployeeAttendance,
     getAttendanceReport,
+    listAttendanceEmployeeOptions,
 } from "./attendance.service.js";
 import { attendanceEventQuerySchema } from "./attendance.validation.js";
 import AppError from "../../common/errors/AppError.js";
@@ -368,3 +369,10 @@ export const attendanceReportController =
             data: result,
         });
     });
+
+export const listAttendanceEmployeeOptionsController = asyncHandler(async (req, res) => {
+    const data = await listAttendanceEmployeeOptions({
+        companyId: req.user.companyId, page: req.query.page, limit: req.query.limit,
+    });
+    return res.json({ success: true, data });
+});

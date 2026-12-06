@@ -18,6 +18,11 @@ export const list = async (req, res, next) => {
   } catch (error) { next(error); }
 };
 
+export const employeeOptions = async (req, res, next) => {
+  try { res.json({ success: true, data: await service.listEmployeeOptions(companyId(req), req.query) }); }
+  catch (error) { next(error); }
+};
+
 export const get = async (req, res, next) => {
   try {
     const { id } = idSchema.parse(req.params);

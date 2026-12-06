@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware.js";
-import { requirePermission } from "../../middleware/permission.middleware.js";
+import { requirePermission, requireAnyPermission } from "../../middleware/permission.middleware.js";
 import { validateBody, validateQuery } from "../../common/validators/zod.js";
 import {
   leaveTypeCreateSchema,
@@ -75,8 +75,13 @@ router.get(
   c.employeeHistory
 );
 router.get(
+  "/employee-options",
+  requireAnyPermission(["leave", "requests", "READ"], ["leave", "requests", "CREATE"]),
+  c.employeeOptions
+);
+router.get(
   "/requests",
-  requirePermission("leave", "requests", "READ"),
+  requireAnyPermission(["leave", "requests", "READ"], ["leave", "requests", "APPROVE"]),
   validateQuery(requestListSchema),
   c.listRequests
 );

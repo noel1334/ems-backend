@@ -15,6 +15,7 @@ import {
     approveAttendanceController,
     generateAttendanceController,
     attendanceReportController,
+    listAttendanceEmployeeOptionsController,
 } from "./attendance.controller.js";
 
 import {
@@ -68,6 +69,12 @@ router.post(
 | Attendance records
 |--------------------------------------------------------------------------
 */
+
+router.get(
+    "/employee-options",
+    permissionMiddleware("attendance", "attendance", "READ"),
+    listAttendanceEmployeeOptionsController,
+);
 
 router.get(
     "/",

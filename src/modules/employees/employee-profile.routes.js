@@ -23,7 +23,7 @@ import {
 
 import { authMiddleware } from "../../middleware/auth.middleware.js";
 import { tenantMiddleware } from "../../middleware/tenant.middleware.js";
-import { requirePermission } from "../../middleware/permission.middleware.js";
+import { requireEmployeeProfilePermission } from "../../middleware/permission.middleware.js";
 import { uploadSingle } from "../../middleware/upload.middleware.js";
 import asyncHandler from "../../common/utils/asyncHandler.js";
 import { listBanks as listMonnifyBanks, resolveMonnifyAccount } from "../payments/monnify/monnify.service.js";
@@ -38,7 +38,7 @@ router.use(
 // Company-specific Monnify directory and Name Enquiry used by employee bank details.
 router.get(
     "/bank-directory/monnify",
-    requirePermission("employees", "employee-profile", "READ"),
+    requireEmployeeProfilePermission("READ"),
     asyncHandler(async (req, res) => {
         const data = await listMonnifyBanks(req.tenant.id);
         return res.status(200).json({ success: true, message: "Monnify bank directory loaded", data });
@@ -47,7 +47,7 @@ router.get(
 
 router.post(
     "/bank-directory/monnify/resolve",
-    requirePermission("employees", "employee-profile", "UPDATE"),
+    requireEmployeeProfilePermission("UPDATE"),
     asyncHandler(async (req, res) => {
         const data = await resolveMonnifyAccount(req.tenant.id, req.body?.accountNumber, req.body?.bankCode);
         return res.status(200).json({ success: true, message: "Monnify account verified", data });
@@ -57,178 +57,110 @@ router.post(
 
 router.post(
     "/:id/bank-accounts",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "UPDATE"
-    ),
+    requireEmployeeProfilePermission("UPDATE"),
     addBankAccount
 );
 
 router.get(
     "/:id/bank-accounts",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "READ"
-    ),
+    requireEmployeeProfilePermission("READ"),
     listBankAccounts
 );
 
 router.patch(
     "/:id/bank-accounts/:accountId",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "UPDATE"
-    ),
+    requireEmployeeProfilePermission("UPDATE"),
     updateBankAccount
 );
 
 router.delete(
     "/:id/bank-accounts/:accountId",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "UPDATE"
-    ),
+    requireEmployeeProfilePermission("UPDATE"),
     deleteBankAccount
 );
 
 router.post(
     "/:id/education",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "UPDATE"
-    ),
+    requireEmployeeProfilePermission("UPDATE"),
     addEducation
 );
 
 router.get(
     "/:id/education",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "READ"
-    ),
+    requireEmployeeProfilePermission("READ"),
     listEducation
 );
 
 router.patch(
     "/:id/education/:educationId",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "UPDATE"
-    ),
+    requireEmployeeProfilePermission("UPDATE"),
     updateEducation
 );
 
 router.delete(
     "/:id/education/:educationId",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "UPDATE"
-    ),
+    requireEmployeeProfilePermission("UPDATE"),
     deleteEducation
 );
 
 router.post(
     "/:id/experience",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "UPDATE"
-    ),
+    requireEmployeeProfilePermission("UPDATE"),
     addExperience
 );
 
 router.get(
     "/:id/experience",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "READ"
-    ),
+    requireEmployeeProfilePermission("READ"),
     listExperience
 );
 
 router.patch(
     "/:id/experience/:experienceId",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "UPDATE"
-    ),
+    requireEmployeeProfilePermission("UPDATE"),
     updateExperience
 );
 
 router.delete(
     "/:id/experience/:experienceId",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "UPDATE"
-    ),
+    requireEmployeeProfilePermission("UPDATE"),
     deleteExperience
 );
 
 router.get(
     "/:id/documents",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "READ"
-    ),
+    requireEmployeeProfilePermission("READ"),
     listDocuments
 );
 
 router.get(
     "/:id/documents/:documentId/url",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "READ"
-    ),
+    requireEmployeeProfilePermission("READ"),
     getDocumentUrl
 );
 
 router.post(
     "/:id/documents",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "UPDATE"
-    ),
+    requireEmployeeProfilePermission("UPDATE"),
     uploadSingle("document"),
     uploadDocument
 );
 
 router.delete(
     "/:id/documents/:documentId",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "UPDATE"
-    ),
+    requireEmployeeProfilePermission("UPDATE"),
     deleteDocument
 );
 
 router.get(
     "/:id/profile-photo/url",
-    requirePermission("employees", "employee-profile", "READ"),
+    requireEmployeeProfilePermission("READ"),
     getProfilePhotoUrl
 );
 
 router.post(
     "/:id/profile-photo",
-    requirePermission(
-        "employees",
-        "employee-profile",
-        "UPDATE"
-    ),
+    requireEmployeeProfilePermission("UPDATE"),
     uploadSingle("photo"),
     updateProfilePhoto
 );

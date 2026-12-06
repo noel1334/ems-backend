@@ -105,3 +105,13 @@ export const cancelTransaction = async (companyId, actorUserId, transactionId, c
   await writeAudit(prisma, { companyId, actorUserId, action: "UPDATE", module: "inventory", resource: "transaction", resourceId: result.id, ipAddress: context.ipAddress, userAgent: context.userAgent, metadata: { status: "CANCELLED" } });
   return result;
 };
+
+
+// Least-privilege employee picker for stock issues: no salary, contact, bank,
+// attendance, or profile fields are returned to inventory-only users.
+export const listEmployeesForInventory = async (companyId) => prisma.employee.findMany({
+  where: { companyId, employmentStatus: "ACTIVE" },
+  select: { id: true, employeeNumber: true, firstName: true, lastName: true },
+  orderBy: [{ firstName: "asc" }, { lastName: "asc" }],
+  take: 500,
+});

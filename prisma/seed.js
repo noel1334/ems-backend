@@ -413,6 +413,8 @@ const permissions = [
   { module: "dashboard", resource: "dashboard", action: "READ", description: "View dashboard overview" },
   { module: "employees", resource: "employee-profile", action: "READ", description: "View employee profile" },
   { module: "employees", resource: "employee-profile", action: "UPDATE", description: "Update employee profile" },
+  { module: "self", resource: "self", action: "READ", description: "View own employee self-service information" },
+  { module: "self", resource: "self", action: "UPDATE", description: "Update own personal profile and self-service records" },
   { module: "holidays", resource: "holiday", action: "CREATE", description: "Create company holidays" },
   { module: "holidays", resource: "holiday", action: "DELETE", description: "Delete company holidays" },
   { module: "holidays", resource: "holiday", action: "READ", description: "View company holidays" },
@@ -641,18 +643,12 @@ const seed = async () => {
     .map((permission) => `${permission.module}:${permission.resource}:${permission.action}`);
 
   const employeePermissionKeys = permissions
-    .filter(
-      (permission) =>
-        (permission.action === "READ" &&
-        ["dashboard", "employees", "attendance", "leave", "payroll", "wallet", "inventory"].includes(
-          permission.module
-        )) ||
-        (permission.module === "inventory" && permission.resource === "transactions" && permission.action === "APPROVE")
+    .filter((permission) =>
+      (permission.module === "dashboard" && permission.resource === "dashboard" && permission.action === "READ") ||
+      (permission.module === "self" && permission.resource === "self" && ["READ", "UPDATE"].includes(permission.action)) ||
+      (permission.module === "inventory" && permission.resource === "transactions" && permission.action === "APPROVE")
     )
-    .map(
-      (permission) =>
-        `${permission.module}:${permission.resource}:${permission.action}`
-    );
+    .map((permission) => `${permission.module}:${permission.resource}:${permission.action}`);
 
   const isTenantPermission = (permission) =>
     !["system", "platform"].includes(String(permission.module).toLowerCase()) &&

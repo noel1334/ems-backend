@@ -1,8 +1,10 @@
 import * as service from "./self-service.service.js";
+import { updateMyProfileSchema } from "./self-service.validation.js";
 
 const context = (req) => ({ userId: req.user.userId, companyId: req.user.companyId });
 
 export const profile = async (req, res, next) => { try { res.json({ success: true, data: await service.getMyProfile(context(req)) }); } catch (e) { next(e); } };
+export const updateProfile = async (req, res, next) => { try { const data = updateMyProfileSchema.parse(req.body); res.json({ success: true, message: "Personal profile updated", data: await service.updateMyProfile({ ...context(req), data }) }); } catch (e) { next(e); } };
 export const attendance = async (req, res, next) => { try { res.json({ success: true, data: await service.getMyAttendance({ ...context(req), ...req.query }) }); } catch (e) { next(e); } };
 export const schedule = async (req, res, next) => { try { res.json({ success: true, data: await service.getMySchedule({ ...context(req), ...req.query }) }); } catch (e) { next(e); } };
 export const leave = async (req, res, next) => { try { res.json({ success: true, data: await service.getMyLeave({ ...context(req), ...req.query }) }); } catch (e) { next(e); } };

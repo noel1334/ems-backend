@@ -40,6 +40,7 @@ export const listEmployees = asyncHandler(
         const result =
             await listEmployeesService({
                 companyId: req.tenant.id,
+                employeeId: req.employeeSelfScope ? req.employeeId : undefined,
                 query
             });
 
@@ -56,7 +57,7 @@ export const getEmployee = asyncHandler(
     async (req, res) => {
         const employee =
             await getEmployeeService({
-                employeeId: req.params.id,
+                employeeId: req.employeeSelfScope ? req.employeeId : req.params.id,
                 companyId: req.tenant.id
             });
 

@@ -638,3 +638,14 @@ export async function isEmployeeOnApprovedLeave(
     },
   });
 }
+
+
+export async function listEmployeeOptions(req) {
+  const cid = companyId(req);
+  return prisma.employee.findMany({
+    where: { companyId: cid, employmentStatus: "ACTIVE" },
+    select: { id: true, employeeNumber: true, firstName: true, lastName: true, employmentStatus: true },
+    orderBy: [{ firstName: "asc" }, { lastName: "asc" }],
+    take: 500,
+  });
+}

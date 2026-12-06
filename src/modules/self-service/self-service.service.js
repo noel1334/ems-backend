@@ -34,12 +34,25 @@ export const getMyProfile = async ({ userId, companyId }) => {
     select: {
       id: true, employeeNumber: true, firstName: true, middleName: true, lastName: true,
       email: true, phone: true, gender: true, dateOfBirth: true, maritalStatus: true,
-      address: true, city: true, state: true, country: true, jobTitle: true,
+      address: true, city: true, state: true, country: true, departmentId: true, designationId: true, managerId: true, jobTitle: true,
       employeeType: true, employmentStatus: true, hireDate: true, profilePhotoUrl: true,
       department: { select: { id: true, name: true, code: true } },
       designation: { select: { id: true, name: true, code: true } },
       manager: { select: { id: true, firstName: true, lastName: true, employeeNumber: true } },
     },
+  });
+};
+
+
+export const updateMyProfile = async ({ userId, companyId, data }) => {
+  const employeeId = await employeeForUser(userId, companyId);
+  const allowed = ["phone", "gender", "dateOfBirth", "maritalStatus", "address", "city", "state", "country"];
+  const update = Object.fromEntries(allowed.filter((key) => Object.prototype.hasOwnProperty.call(data, key)).map((key) => [key, data[key]]));
+  if (!Object.keys(update).length) throw new AppError("No supported personal profile fields were supplied", 400, "EMPTY_PROFILE_UPDATE");
+  return prisma.employee.update({
+    where: { id: employeeId },
+    data: update,
+    select: { id: true, phone: true, gender: true, dateOfBirth: true, maritalStatus: true, address: true, city: true, state: true, country: true, profilePhotoUrl: true },
   });
 };
 

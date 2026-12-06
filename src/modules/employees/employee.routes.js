@@ -10,7 +10,7 @@ import {
 
 import { authMiddleware } from "../../middleware/auth.middleware.js";
 import { tenantMiddleware } from "../../middleware/tenant.middleware.js";
-import { requirePermission } from "../../middleware/permission.middleware.js";
+import { requirePermission, requireEmployeeDirectoryRead } from "../../middleware/permission.middleware.js";
 
 const router = Router();
 
@@ -21,11 +21,7 @@ router.use(
 
 router.get(
     "/",
-    requirePermission(
-        "employees",
-        "employees",
-        "READ"
-    ),
+    requireEmployeeDirectoryRead,
     listEmployees
 );
 
@@ -41,11 +37,7 @@ router.post(
 
 router.get(
     "/:id",
-    requirePermission(
-        "employees",
-        "employees",
-        "READ"
-    ),
+    requireEmployeeDirectoryRead,
     getEmployee
 );
 

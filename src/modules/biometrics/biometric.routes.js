@@ -9,6 +9,7 @@ import * as fingerprintController from "./fingerprint.controller.js";
 const router = Router();
 router.use(authenticate);
 
+router.get("/employee-options", requirePermission("biometrics", "biometrics", "READ"), controller.employeeOptions);
 router.get("/", requirePermission("biometrics", "biometrics", "READ"), controller.list);
 router.get("/:id", requirePermission("biometrics", "biometrics", "READ"), controller.get);
 router.post("/register", biometricRateLimit, requirePermission("biometrics", "biometrics", "CREATE"), controller.register);
