@@ -62,7 +62,7 @@ export const getMyAttendance = async ({ userId, companyId, from, to, page = 1, l
   const take = Math.min(Math.max(Number(limit) || 31, 1), 100);
   const skip = (Math.max(Number(page) || 1, 1) - 1) * take;
   const [items, total] = await prisma.$transaction([
-    prisma.attendance.findMany({ where, orderBy: { attendanceDate: "desc" }, skip, take, include: { shift: { select: { id: true, name: true, code: true } }, breaks: { orderBy: { breakStartAt: "asc" } } } }),
+    prisma.attendance.findMany({ where, orderBy: { attendanceDate: "desc" }, skip, take, include: { breaks: { orderBy: { breakStartAt: "asc" } } } }),
     prisma.attendance.count({ where }),
   ]);
   return { items, pagination: { page: Math.floor(skip / take) + 1, limit: take, total, pages: Math.ceil(total / take) } };
