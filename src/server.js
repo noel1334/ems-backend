@@ -5,6 +5,7 @@ import logger from "./config/logger.js";
 import { bootstrapDemoData } from "./bootstrap/demo-bootstrap.js";
 import { bootstrapRoleDefinitions } from "./bootstrap/role-bootstrap.js";
 import { reconcilePayrollSalaryPermissions } from "./bootstrap/payroll-salary-permission-bootstrap.js";
+import { reconcileDailyBonusPermissions } from "./bootstrap/daily-bonus-permission-bootstrap.js";
 import { startPayrollPayoutReconciliationWorker } from "./modules/payroll/payroll.payout.service.js";
 import { startProviderFundingMonitor } from "./modules/wallet/funding/provider-funding-monitor.worker.js";
 
@@ -15,6 +16,7 @@ const startServer = async () => {
     // Repair narrowly-scoped salary READ/UPDATE grants before accepting API traffic.
     // This also covers deployments that use `prisma db push` instead of SQL migrations.
     await reconcilePayrollSalaryPermissions();
+    await reconcileDailyBonusPermissions();
     await bootstrapDemoData();
 
     const stopPayoutReconciliation = startPayrollPayoutReconciliationWorker();

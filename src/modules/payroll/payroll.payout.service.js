@@ -463,11 +463,13 @@ const refreshBatchStatus = async (tx, companyId, batchId, periodId) => {
   if (rows.every((row) => row.status === "PAID") && !needsReview) {
     await tx.payrollPeriod.update({ where: { id: periodId }, data: { status: "PAID" } });
     await tx.payrollItem.updateMany({ where: { companyId, periodId }, data: { status: "PAID" } });
+    await tx.dailyBonus.updateMany({ where: { companyId, payrollPeriodId: periodId, status: "APPROVED" }, data: { status: "PAID" } });
   } else {
     const period = await tx.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null }, select: { status: true } });
     if (period?.status === "PAID") {
       await tx.payrollPeriod.update({ where: { id: periodId }, data: { status: "FINALIZED" } });
       await tx.payrollItem.updateMany({ where: { companyId, periodId, status: "PAID" }, data: { status: "FINALIZED" } });
+      await tx.dailyBonus.updateMany({ where: { companyId, payrollPeriodId: periodId, status: "PAID" }, data: { status: "APPROVED" } });
     }
   }
 };

@@ -25,10 +25,22 @@ import {
 } from "./payroll.validators.js";
 
 import * as controller from "./payroll.controller.js";
+import * as dailyBonusController from "./daily-bonus.controller.js";
+import { dailyBonusSettingsSchema, dailyBonusCreateSchema, dailyBonusListSchema, dailyBonusRejectSchema } from "./daily-bonus.validation.js";
 
 const router = Router();
 
 router.use(authenticate);
+
+// Optional company-level daily bonus policy and employee entries.
+router.get("/daily-bonuses/settings", requirePermission("payroll", "daily-bonuses", "READ"), asyncHandler(dailyBonusController.getSettings));
+router.put("/daily-bonuses/settings", requirePermission("payroll", "daily-bonuses", "MANAGE"), validate(dailyBonusSettingsSchema), asyncHandler(dailyBonusController.saveSettings));
+router.get("/daily-bonuses", requirePermission("payroll", "daily-bonuses", "READ"), validate(dailyBonusListSchema, "query"), asyncHandler(dailyBonusController.list));
+router.post("/daily-bonuses", requirePermission("payroll", "daily-bonuses", "CREATE"), validate(dailyBonusCreateSchema), asyncHandler(dailyBonusController.create));
+router.patch("/daily-bonuses/:id/approve", requirePermission("payroll", "daily-bonuses", "APPROVE"), asyncHandler(dailyBonusController.approve));
+router.patch("/daily-bonuses/:id/reject", requirePermission("payroll", "daily-bonuses", "APPROVE"), validate(dailyBonusRejectSchema), asyncHandler(dailyBonusController.reject));
+router.delete("/daily-bonuses/:id", requirePermission("payroll", "daily-bonuses", "UPDATE"), asyncHandler(dailyBonusController.remove));
+
 
 router.get(
   "/payouts/config",

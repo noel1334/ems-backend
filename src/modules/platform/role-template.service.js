@@ -179,5 +179,31 @@ export const instantiateTenantSystemRoles = async (tx, companyId) => {
     const ids = version.permissions.map((entry) => entry.permissionId);
     if (ids.length) await tx.rolePermission.createMany({ data: ids.map((permissionId) => ({ roleId: role.id, permissionId })), skipDuplicates: true });
   }
+  // Daily Bonus permissions are granted to freshly provisioned core roles too.
+  // HR Admin can submit entries; Company Admin and Finance Admin can also approve/manage.
+  const dailyBonusPermissions = await tx.permission.findMany({
+    where: { module: "payroll", resource: "daily-bonuses", isActive: true },
+    select: { id: true, action: true },
+  });
+  if (dailyBonusPermissions.length) {
+    const permissionIds = new Map(dailyBonusPermissions.map((item) => [item.action, item.id]));
+    const roleRows = await tx.role.findMany({
+      where: { companyId, scope: "COMPANY", name: { in: coreKeys } },
+      select: { id: true, name: true },
+    });
+    const grants = [];
+    for (const role of roleRows) {
+      const actions = role.name === "HR_ADMIN"
+        ? ["READ", "CREATE", "UPDATE"]
+        : ["COMPANY_ADMIN", "FINANCE_ADMIN"].includes(role.name)
+          ? ["READ", "CREATE", "UPDATE", "APPROVE", "MANAGE"]
+          : [];
+      for (const action of actions) {
+        const permissionId = permissionIds.get(action);
+        if (permissionId) grants.push({ roleId: role.id, permissionId });
+      }
+    }
+    if (grants.length) await tx.rolePermission.createMany({ data: grants, skipDuplicates: true });
+  }
   return tx.role.findMany({ where: { companyId, scope: "COMPANY", name: { in: coreKeys } }, orderBy: { name: "asc" } });
 };

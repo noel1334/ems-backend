@@ -813,6 +813,59 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
       },
     });
 
+    // Approved manual bonuses are attached to this payroll period once.
+    // Attendance-rate bonuses use approved attendance only; manual entries
+    // override the automatic rate for the same employee/date.
+    const dailyBonusSettings = await tx.dailyBonusSetting.findUnique({ where: { companyId } });
+    const dailyBonusRows = await tx.dailyBonus.findMany({
+      where: {
+        companyId,
+        bonusDate: { gte: period.startDate, lte: period.endDate },
+        status: { in: ["PENDING", "APPROVED"] },
+        OR: [{ payrollPeriodId: null }, { payrollPeriodId: period.id }],
+      },
+      select: { id: true, employeeId: true, bonusDate: true, amount: true, status: true },
+    });
+    if (dailyBonusRows.some((bonus) => bonus.status === "PENDING")) {
+      throw new AppError("Review or reject all pending Daily Bonus entries in this payroll period before calculating salary. Pending bonuses are never silently skipped.", 409);
+    }
+    const approvedManualBonusesByEmployee = new Map();
+    const existingBonusDatesByEmployee = new Map();
+    for (const bonus of dailyBonusRows) {
+      const dayKey = bonus.bonusDate.toISOString().slice(0, 10);
+      if (!existingBonusDatesByEmployee.has(bonus.employeeId)) existingBonusDatesByEmployee.set(bonus.employeeId, new Set());
+      existingBonusDatesByEmployee.get(bonus.employeeId).add(dayKey);
+      if (bonus.status === "APPROVED") {
+        if (!approvedManualBonusesByEmployee.has(bonus.employeeId)) approvedManualBonusesByEmployee.set(bonus.employeeId, []);
+        approvedManualBonusesByEmployee.get(bonus.employeeId).push(bonus);
+      }
+    }
+    const attendanceBonusUnitsByEmployee = new Map();
+    if (dailyBonusSettings?.enabled && dailyBonusSettings.mode === "ATTENDANCE_RATE" && money(dailyBonusSettings.dailyRate).greaterThan(0) && employees.length) {
+      const qualifyingAttendance = await tx.attendance.findMany({
+        where: {
+          companyId,
+          employeeId: { in: employees.map((item) => item.id) },
+          attendanceDate: { gte: period.startDate, lte: period.endDate },
+          status: { in: ["PRESENT", "LATE", "HALF_DAY"] },
+          approvalStatus: "APPROVED",
+        },
+        select: { employeeId: true, attendanceDate: true, status: true },
+      });
+      for (const record of qualifyingAttendance) {
+        const dayKey = record.attendanceDate.toISOString().slice(0, 10);
+        if (existingBonusDatesByEmployee.get(record.employeeId)?.has(dayKey)) continue;
+        if (!attendanceBonusUnitsByEmployee.has(record.employeeId)) attendanceBonusUnitsByEmployee.set(record.employeeId, new Map());
+        attendanceBonusUnitsByEmployee.get(record.employeeId).set(dayKey, record.status === "HALF_DAY" ? new Decimal("0.5") : new Decimal("1"));
+      }
+    }
+    const activeEmployeeIds = new Set(employees.map((item) => item.id));
+    const bonusEmployeeWithoutPayrollEligibility = [...approvedManualBonusesByEmployee.keys()].find((id) => !activeEmployeeIds.has(id));
+    if (bonusEmployeeWithoutPayrollEligibility) {
+      throw new AppError(`Cannot calculate payroll: employee ${bonusEmployeeWithoutPayrollEligibility} has an approved daily bonus but is not in the active employee payroll population. Review the employee status before proceeding.`, 409);
+    }
+    const appliedManualBonusIds = [];
+
     for (const employee of employees) {
       const salary = await getSalaryForPeriod(
         tx,
@@ -822,6 +875,9 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
       );
 
       if (!salary) {
+        if ((approvedManualBonusesByEmployee.get(employee.id) ?? []).length || (attendanceBonusUnitsByEmployee.get(employee.id)?.size ?? 0) > 0) {
+          throw new AppError(`Cannot calculate payroll: ${employee.id} has a daily bonus but no active salary assignment for this period. Assign a salary or correct the bonus before recalculating.`, 409);
+        }
         continue;
       }
 
@@ -876,6 +932,37 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
         });
       }
 
+      const regularGrossBeforeDailyBonus = basicSalary.plus(totalEarnings);
+      const employeeManualBonuses = approvedManualBonusesByEmployee.get(employee.id) ?? [];
+      const manualBonusAmount = employeeManualBonuses.reduce((total, bonus) => total.plus(bonus.amount), new Decimal(0));
+      if (manualBonusAmount.greaterThan(0)) {
+        totalEarnings = totalEarnings.plus(manualBonusAmount);
+        earningLines.push({
+          name: `Daily Bonus (${employeeManualBonuses.length} approved entr${employeeManualBonuses.length === 1 ? "y" : "ies"})`,
+          code: "DAILY_BONUS_MANUAL",
+          type: "EARNING",
+          amount: manualBonusAmount.toFixed(2),
+          taxable: dailyBonusSettings?.isTaxable ?? true,
+          pensionable: dailyBonusSettings?.isPensionable ?? false,
+        });
+        appliedManualBonusIds.push(...employeeManualBonuses.map((bonus) => bonus.id));
+      }
+
+      const attendanceBonusUnits = [...(attendanceBonusUnitsByEmployee.get(employee.id)?.values() ?? [])]
+        .reduce((total, units) => total.plus(units), new Decimal(0));
+      if (attendanceBonusUnits.greaterThan(0) && dailyBonusSettings) {
+        const attendanceBonusAmount = money(dailyBonusSettings.dailyRate).mul(attendanceBonusUnits);
+        totalEarnings = totalEarnings.plus(attendanceBonusAmount);
+        earningLines.push({
+          name: `Attendance Daily Bonus (${attendanceBonusUnits.toString()} approved attendance units)`,
+          code: "DAILY_BONUS_ATTENDANCE",
+          type: "EARNING",
+          amount: attendanceBonusAmount.toFixed(2),
+          taxable: dailyBonusSettings.isTaxable,
+          pensionable: dailyBonusSettings.isPensionable,
+        });
+      }
+
       const grossSalary = basicSalary.plus(totalEarnings);
 
       let totalDeductions = new Decimal(0);
@@ -908,7 +995,8 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
 
         if (component.calculation === "ATTENDANCE_DEDUCTION") {
           amount = calculateUnpaidDeduction({
-            grossSalary,
+            // Do not apply unpaid-calendar-day deduction to a bonus already earned for a specific day.
+            grossSalary: regularGrossBeforeDailyBonus,
             unpaidDays,
             periodStart: period.startDate,
             periodEnd: period.endDate,
@@ -960,6 +1048,13 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
             create: [...earningLines, ...deductionLines],
           },
         },
+      });
+    }
+
+    if (appliedManualBonusIds.length) {
+      await tx.dailyBonus.updateMany({
+        where: { companyId, id: { in: appliedManualBonusIds }, status: "APPROVED", OR: [{ payrollPeriodId: null }, { payrollPeriodId: period.id }] },
+        data: { payrollPeriodId: period.id },
       });
     }
 
@@ -1159,6 +1254,10 @@ export const reopenPayrollForCorrection = async (companyId, periodId, actorId, r
       where: { companyId, periodId },
       data: { status: "CALCULATED", approvedAt: null },
     });
+    await tx.dailyBonus.updateMany({
+      where: { companyId, payrollPeriodId: periodId, status: "PAID" },
+      data: { status: "APPROVED" },
+    });
     const updated = await tx.payrollPeriod.update({ where: { id: periodId }, data: { status: "CALCULATED" } });
     await writeAudit(tx, {
       companyId, actorUserId: actorId, action: "UPDATE", module: "payroll",
@@ -1239,8 +1338,10 @@ export const updatePayrollDisbursement = async (companyId, disbursementId, actor
     if (all.length > 0 && all.every((row) => row.status === "PAID")) {
       await tx.payrollPeriod.update({ where: { id: record.periodId }, data: { status: "PAID" } });
       await tx.payrollItem.updateMany({ where: { companyId, periodId: record.periodId }, data: { status: "PAID" } });
+      await tx.dailyBonus.updateMany({ where: { companyId, payrollPeriodId: record.periodId, status: "APPROVED" }, data: { status: "PAID" } });
     } else if (period.status === "PAID") {
       await tx.payrollPeriod.update({ where: { id: record.periodId }, data: { status: "FINALIZED" } });
+      await tx.dailyBonus.updateMany({ where: { companyId, payrollPeriodId: record.periodId, status: "PAID" }, data: { status: "APPROVED" } });
     }
     await writeAudit(tx, { companyId, actorUserId: actorId, action: "UPDATE", module: "payroll", resource: "payroll_disbursement", resourceId: record.id, metadata: { previousStatus: record.status, status, externalReference: status === "PAID" ? reference : undefined, note: note || undefined } });
     return updated;
