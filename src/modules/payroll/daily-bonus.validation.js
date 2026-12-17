@@ -29,3 +29,25 @@ export const dailyBonusListSchema = z.object({
   if (value.from && value.to && value.to < value.from) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["to"], message: "End date cannot be before start date." });
 });
 export const dailyBonusRejectSchema = z.object({ reason: z.string().trim().min(4).max(300) });
+
+
+export const dailyBonusCatalogSchema = z.object({
+  name: z.string().trim().min(2).max(100),
+  description: z.string().trim().max(300).optional(),
+  category: z.string().trim().min(2).max(50).default("GENERAL"),
+  defaultAmount: z.coerce.number().positive().max(1000000000),
+  maximumAmount: z.coerce.number().positive().max(1000000000).nullable().optional(),
+  isTaxable: z.boolean().default(true),
+  isPensionable: z.boolean().default(false),
+});
+export const dailyBonusCatalogUpdateSchema = dailyBonusCatalogSchema.partial().extend({ isActive: z.boolean().optional() });
+export const dailyBonusBatchSchema = z.object({
+  catalogId: z.string().uuid(), bonusDate: dateOnly,
+  amount: z.coerce.number().positive().max(1000000000).optional(),
+  description: z.string().trim().max(300).optional(),
+  entries: z.array(z.object({ employeeId: z.string().uuid(), amount: z.coerce.number().positive().max(1000000000).optional() })).min(1).max(500),
+});
+export const dailyBonusUpdateSchema = z.object({
+  bonusDate: dateOnly.optional(), amount: z.coerce.number().positive().max(1000000000).optional(),
+  description: z.string().trim().max(300).optional(),
+}).refine((value) => Object.keys(value).length > 0, "Provide at least one field to update.");

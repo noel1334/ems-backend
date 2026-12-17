@@ -421,6 +421,7 @@ model Company {
   payrollPayoutBatches          PayrollPayoutBatch[]
   payrollPayoutWebhookEvents    PayrollPayoutWebhookEvent[]
   dailyBonusSetting             DailyBonusSetting?
+  dailyBonusCatalog             DailyBonusCatalog[]
   dailyBonuses                   DailyBonus[]
   biometricRecords              BiometricRecord[]
   inventoryLocations            InventoryLocation[]
@@ -1604,6 +1605,27 @@ model PayrollPayoutWebhookEvent {
   @@map("payroll_payout_webhook_events")
 }
 
+model DailyBonusCatalog {
+  id             String       @id @default(uuid())
+  companyId      String
+  name           String
+  description    String?
+  category       String       @default("GENERAL")
+  defaultAmount  Decimal      @db.Decimal(18, 2)
+  maximumAmount  Decimal?     @db.Decimal(18, 2)
+  isTaxable      Boolean      @default(true)
+  isPensionable  Boolean      @default(false)
+  isActive       Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  company        Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  bonuses        DailyBonus[]
+
+  @@unique([companyId, name])
+  @@index([companyId, isActive, category])
+  @@map("daily_bonus_catalog")
+}
+
 model DailyBonusSetting {
   id                String          @id @default(uuid())
   companyId         String          @unique
@@ -1624,6 +1646,10 @@ model DailyBonus {
   id               String           @id @default(uuid())
   companyId        String
   employeeId       String
+  catalogId        String?
+  catalogName      String?
+  isTaxable        Boolean          @default(true)
+  isPensionable    Boolean          @default(false)
   bonusDate        DateTime
   amount           Decimal          @db.Decimal(18, 2)
   description      String?
@@ -1637,6 +1663,7 @@ model DailyBonus {
   updatedAt        DateTime         @updatedAt
   company          Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
   employee         Employee         @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  catalog          DailyBonusCatalog? @relation(fields: [catalogId], references: [id], onDelete: SetNull)
   payrollPeriod    PayrollPeriod?   @relation(fields: [payrollPeriodId], references: [id], onDelete: SetNull)
   createdBy        User?            @relation("DailyBonusCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
   approvedBy       User?            @relation("DailyBonusApprovedBy", fields: [approvedByUserId], references: [id], onDelete: SetNull)
@@ -1645,6 +1672,7 @@ model DailyBonus {
   @@index([companyId, bonusDate, status])
   @@index([companyId, status, payrollPeriodId])
   @@index([employeeId, bonusDate])
+  @@index([catalogId])
   @@map("daily_bonuses")
 }
 

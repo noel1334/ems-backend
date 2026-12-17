@@ -26,7 +26,7 @@ import {
 
 import * as controller from "./payroll.controller.js";
 import * as dailyBonusController from "./daily-bonus.controller.js";
-import { dailyBonusSettingsSchema, dailyBonusCreateSchema, dailyBonusListSchema, dailyBonusRejectSchema } from "./daily-bonus.validation.js";
+import { dailyBonusSettingsSchema, dailyBonusCreateSchema, dailyBonusListSchema, dailyBonusRejectSchema, dailyBonusCatalogSchema, dailyBonusCatalogUpdateSchema, dailyBonusBatchSchema, dailyBonusUpdateSchema } from "./daily-bonus.validation.js";
 
 const router = Router();
 
@@ -40,6 +40,12 @@ router.post("/daily-bonuses", requirePermission("payroll", "daily-bonuses", "CRE
 router.patch("/daily-bonuses/:id/approve", requirePermission("payroll", "daily-bonuses", "APPROVE"), asyncHandler(dailyBonusController.approve));
 router.patch("/daily-bonuses/:id/reject", requirePermission("payroll", "daily-bonuses", "APPROVE"), validate(dailyBonusRejectSchema), asyncHandler(dailyBonusController.reject));
 router.delete("/daily-bonuses/:id", requirePermission("payroll", "daily-bonuses", "UPDATE"), asyncHandler(dailyBonusController.remove));
+router.get("/daily-bonuses/catalog", requirePermission("payroll", "daily-bonuses", "READ"), asyncHandler(dailyBonusController.catalogList));
+router.post("/daily-bonuses/catalog", requirePermission("payroll", "daily-bonuses", "CREATE"), validate(dailyBonusCatalogSchema), asyncHandler(dailyBonusController.catalogCreate));
+router.patch("/daily-bonuses/catalog/:id", requirePermission("payroll", "daily-bonuses", "UPDATE"), validate(dailyBonusCatalogUpdateSchema), asyncHandler(dailyBonusController.catalogUpdate));
+router.delete("/daily-bonuses/catalog/:id", requirePermission("payroll", "daily-bonuses", "UPDATE"), asyncHandler(dailyBonusController.catalogRemove));
+router.post("/daily-bonuses/batch", requirePermission("payroll", "daily-bonuses", "CREATE"), validate(dailyBonusBatchSchema), asyncHandler(dailyBonusController.batchAssign));
+router.patch("/daily-bonuses/:id", requirePermission("payroll", "daily-bonuses", "UPDATE"), validate(dailyBonusUpdateSchema), asyncHandler(dailyBonusController.update));
 
 
 router.get(

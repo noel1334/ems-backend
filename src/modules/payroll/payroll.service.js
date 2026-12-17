@@ -824,7 +824,7 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
         status: { in: ["PENDING", "APPROVED"] },
         OR: [{ payrollPeriodId: null }, { payrollPeriodId: period.id }],
       },
-      select: { id: true, employeeId: true, bonusDate: true, amount: true, status: true },
+      select: { id: true, employeeId: true, bonusDate: true, amount: true, status: true, catalogName: true, isTaxable: true, isPensionable: true },
     });
     if (dailyBonusRows.some((bonus) => bonus.status === "PENDING")) {
       throw new AppError("Review or reject all pending Daily Bonus entries in this payroll period before calculating salary. Pending bonuses are never silently skipped.", 409);
@@ -934,19 +934,20 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
 
       const regularGrossBeforeDailyBonus = basicSalary.plus(totalEarnings);
       const employeeManualBonuses = approvedManualBonusesByEmployee.get(employee.id) ?? [];
-      const manualBonusAmount = employeeManualBonuses.reduce((total, bonus) => total.plus(bonus.amount), new Decimal(0));
-      if (manualBonusAmount.greaterThan(0)) {
-        totalEarnings = totalEarnings.plus(manualBonusAmount);
-        earningLines.push({
-          name: `Daily Bonus (${employeeManualBonuses.length} approved entr${employeeManualBonuses.length === 1 ? "y" : "ies"})`,
-          code: "DAILY_BONUS_MANUAL",
-          type: "EARNING",
-          amount: manualBonusAmount.toFixed(2),
-          taxable: dailyBonusSettings?.isTaxable ?? true,
-          pensionable: dailyBonusSettings?.isPensionable ?? false,
-        });
-        appliedManualBonusIds.push(...employeeManualBonuses.map((bonus) => bonus.id));
+      const manualBonusGroups = new Map();
+      for (const bonus of employeeManualBonuses) {
+        const taxable = bonus.isTaxable ?? dailyBonusSettings?.isTaxable ?? true;
+        const pensionable = bonus.isPensionable ?? dailyBonusSettings?.isPensionable ?? false;
+        const key = `${taxable}:${pensionable}`;
+        if (!manualBonusGroups.has(key)) manualBonusGroups.set(key, { amount: new Decimal(0), count: 0, taxable, pensionable });
+        const group = manualBonusGroups.get(key);
+        group.amount = group.amount.plus(bonus.amount); group.count += 1;
       }
+      for (const group of manualBonusGroups.values()) {
+        totalEarnings = totalEarnings.plus(group.amount);
+        earningLines.push({ name: `Daily Bonus (${group.count} approved entr${group.count === 1 ? "y" : "ies"})`, code: "DAILY_BONUS_MANUAL", type: "EARNING", amount: group.amount.toFixed(2), taxable: group.taxable, pensionable: group.pensionable });
+      }
+      if (employeeManualBonuses.length) appliedManualBonusIds.push(...employeeManualBonuses.map((bonus) => bonus.id));
 
       const attendanceBonusUnits = [...(attendanceBonusUnitsByEmployee.get(employee.id)?.values() ?? [])]
         .reduce((total, units) => total.plus(units), new Decimal(0));
