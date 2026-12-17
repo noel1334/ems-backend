@@ -4,6 +4,8 @@ import {
   createCompanyService,
   getCompanyService,
   updateCompanyService,
+  uploadCompanyLogoService,
+  removeCompanyLogoService,
 } from "./company.service.js";
 import {
   createCompanySchema,
@@ -39,6 +41,23 @@ export const updateCompany = asyncHandler(async (req, res) => {
 
   return successResponse(res, {
     message: "Company updated successfully",
+    data: mapCompany(company),
+  });
+});
+
+
+export const uploadCompanyLogo = asyncHandler(async (req, res) => {
+  const company = await uploadCompanyLogoService(req.tenant.id, req.file);
+  return successResponse(res, {
+    message: "Company logo uploaded successfully",
+    data: mapCompany(company),
+  });
+});
+
+export const removeCompanyLogo = asyncHandler(async (req, res) => {
+  const company = await removeCompanyLogoService(req.tenant.id);
+  return successResponse(res, {
+    message: "Company logo removed successfully",
     data: mapCompany(company),
   });
 });

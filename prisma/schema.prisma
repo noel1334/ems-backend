@@ -350,6 +350,7 @@ model Company {
   legalName               String?
   industry                String?
   slug                    String                    @unique
+  logoStorageKey          String?
   email                   String?
   phone                   String?
   address                 String?

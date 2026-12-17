@@ -29,7 +29,10 @@ const safeExtension = (originalName = "") => {
 
 const storagePath = ({ companyId, employeeId, category, originalName }) => {
   const ext = safeExtension(originalName);
-  return `${companyId}/${employeeId}/${category}/${crypto.randomUUID()}${ext}`;
+  const fileName = `${crypto.randomUUID()}${ext}`;
+  if (category === "company-logo") return `${companyId}/company-logo/${fileName}`;
+  if (!employeeId) throw new AppError("Employee is required for this storage category", 400, "STORAGE_SCOPE_REQUIRED");
+  return `${companyId}/${employeeId}/${category}/${fileName}`;
 };
 
 // Keep all employee files in the single private bucket configured for this EMS project.
@@ -40,7 +43,7 @@ export const supabaseStorage = {
   async upload(file, { companyId, employeeId, category = "document" } = {}) {
     assertConfigured();
     if (!file?.buffer) throw new AppError("File content is required", 400, "FILE_REQUIRED");
-    if (!companyId || !employeeId) throw new AppError("Tenant and employee are required", 400, "STORAGE_SCOPE_REQUIRED");
+    if (!companyId || (category !== "company-logo" && !employeeId)) throw new AppError("Tenant and employee are required", 400, "STORAGE_SCOPE_REQUIRED");
 
     const bucket = bucketFor(category);
     const objectPath = storagePath({ companyId, employeeId, category, originalName: file.originalname });
