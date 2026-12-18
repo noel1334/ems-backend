@@ -150,8 +150,8 @@ const getProviderBalance = async (provider, companyId = null, fundingRoute = "EM
 const getPeriodAndPending = async (companyId, periodId) => {
   const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null } });
   if (!period) throw new AppError("Payroll period not found.", 404);
-  if (period.status !== "FINALIZED") {
-    throw new AppError("Only finalized payroll that has not been fully paid can be prepared for payment.", 409);
+  if (!["FINALIZED", "PARTIALLY_PAID"].includes(period.status)) {
+    throw new AppError("Only finalized payroll with outstanding employee payments can be prepared for payment.", 409);
   }
   const pending = await prisma.payrollDisbursement.findMany({
     where: { companyId, periodId, status: "PENDING" },
@@ -460,18 +460,36 @@ const refreshBatchStatus = async (tx, companyId, batchId, periodId) => {
   else status = "PARTIAL";
   await tx.payrollPayoutBatch.update({ where: { id: batchId }, data: { status, reservedAmount: currentReservedAmount.toFixed(2) } });
 
-  if (rows.every((row) => row.status === "PAID") && !needsReview) {
-    await tx.payrollPeriod.update({ where: { id: periodId }, data: { status: "PAID" } });
-    await tx.payrollItem.updateMany({ where: { companyId, periodId }, data: { status: "PAID" } });
-    await tx.dailyBonus.updateMany({ where: { companyId, payrollPeriodId: periodId, status: "APPROVED" }, data: { status: "PAID" } });
-  } else {
-    const period = await tx.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null }, select: { status: true } });
-    if (period?.status === "PAID") {
-      await tx.payrollPeriod.update({ where: { id: periodId }, data: { status: "FINALIZED" } });
-      await tx.payrollItem.updateMany({ where: { companyId, periodId, status: "PAID" }, data: { status: "FINALIZED" } });
-      await tx.dailyBonus.updateMany({ where: { companyId, payrollPeriodId: periodId, status: "PAID" }, data: { status: "APPROVED" } });
+  const periodRows = await tx.payrollDisbursement.findMany({ where: { companyId, periodId }, select: { id: true, payrollItemId: true, status: true } });
+  const paidItemIds = periodRows.filter((row) => row.status === "PAID").map((row) => row.payrollItemId);
+  if (paidItemIds.length) {
+    await tx.payrollItem.updateMany({ where: { companyId, id: { in: paidItemIds } }, data: { status: "PAID" } });
+    const pendingAdjustments = await tx.payrollAdjustment.findMany({ where: { companyId, appliedPayrollItemId: { in: paidItemIds }, status: "OUTSTANDING" }, select: { id: true, originPeriodId: true } });
+    if (pendingAdjustments.length) {
+      await tx.payrollAdjustment.updateMany({ where: { companyId, id: { in: pendingAdjustments.map((row) => row.id) }, status: "OUTSTANDING" }, data: { status: "SETTLED" } });
+      for (const originPeriodId of new Set(pendingAdjustments.map((row) => row.originPeriodId))) {
+        const [remaining, originPayments] = await Promise.all([
+          tx.payrollAdjustment.count({ where: { companyId, originPeriodId, status: "OUTSTANDING" } }),
+          tx.payrollDisbursement.findMany({ where: { companyId, periodId: originPeriodId }, select: { status: true } }),
+        ]);
+        if (remaining === 0 && originPayments.length > 0 && originPayments.every((row) => row.status === "PAID")) {
+          await tx.payrollPeriod.update({ where: { id: originPeriodId }, data: { status: "PAID" } });
+          await tx.dailyBonus.updateMany({ where: { companyId, payrollPeriodId: originPeriodId, status: "APPROVED" }, data: { status: "PAID" } });
+        }
+      }
     }
   }
+  const outstandingAdjustments = await tx.payrollAdjustment.count({ where: { companyId, originPeriodId: periodId, status: "OUTSTANDING" } });
+  const everyPaymentPaid = periodRows.length > 0 && periodRows.every((row) => row.status === "PAID");
+  if (everyPaymentPaid && !needsReview) {
+    await tx.payrollPeriod.update({ where: { id: periodId }, data: { status: outstandingAdjustments ? "PARTIALLY_PAID" : "PAID" } });
+    if (!outstandingAdjustments) {
+      await tx.dailyBonus.updateMany({ where: { companyId, payrollPeriodId: periodId, status: "APPROVED" }, data: { status: "PAID" } });
+    }
+  } else if (periodRows.some((row) => row.status === "PAID")) {
+    await tx.payrollPeriod.update({ where: { id: periodId }, data: { status: "PARTIALLY_PAID" } });
+  }
+
 };
 
 const publicProviderResponse = (response, transferId, reference) => ({
@@ -737,7 +755,7 @@ export const executePayrollPayouts = async (companyId, periodId, actorId, provid
     const currentBatch = await tx.payrollPayoutBatch.findFirst({ where: { id: batch.id, companyId, status: "APPROVED", preparationFingerprint: batch.preparationFingerprint } });
     if (!currentBatch) throw new AppError("The approved payout batch changed before reservation. Refresh and review it again.", 409);
     const currentPeriod = await tx.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null } });
-    if (!currentPeriod || currentPeriod.status !== "FINALIZED") throw new AppError("Payroll is no longer finalized and unpaid. No transfer has been initiated.", 409);
+    if (!currentPeriod || !["FINALIZED", "PARTIALLY_PAID"].includes(currentPeriod.status)) throw new AppError("Payroll is no longer finalized with outstanding payments. No transfer has been initiated.", 409);
     const stillPending = await tx.payrollDisbursement.findMany({ where: { companyId, periodId, status: "PENDING" }, select: { id: true } });
     if (stillPending.length !== pendingIds.length || stillPending.some((row) => !pendingIds.includes(row.id))) throw new AppError("The payment register changed after approval. No transfer has been initiated.", 409);
     if (fundingRoute === "EMS_WALLET") {

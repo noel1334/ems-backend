@@ -344,7 +344,7 @@ export async function submitBatch(companyId, payrollPeriodId, userId, input) {
 
   const period = await prisma.payrollPeriod.findFirst({ where: { id: payrollPeriodId, companyId, deletedAt: null }, select: { id: true, status: true } });
   if (!period) throw new AppError("Payroll period not found for this company.", 404);
-  if (period.status !== "FINALIZED") throw new AppError("Only finalized payroll can be submitted to Monnify.", 409);
+  if (!["FINALIZED", "PARTIALLY_PAID"].includes(period.status)) throw new AppError("Only finalized payroll with outstanding employee payments can be submitted to Monnify.", 409);
 
   await assertNoUnresolvedMonnifyBatch(prisma, companyId, payrollPeriodId);
 
@@ -543,7 +543,7 @@ async function buildPayrollPreview(companyId, periodId) {
     select: { id: true, name: true, status: true, isActive: true, payDate: true },
   });
   if (!period) throw new AppError("Payroll period not found for this company.", 404);
-  if (period.status !== "FINALIZED") throw new AppError("Only finalized payroll can be submitted to Monnify.", 409);
+  if (!["FINALIZED", "PARTIALLY_PAID"].includes(period.status)) throw new AppError("Only finalized payroll with outstanding employee payments can be submitted to Monnify.", 409);
   if (period.isActive === false) throw new AppError("Activate this payroll period before submitting salary payments.", 409);
 
   const disbursements = await payrollDisbursementRows(companyId, periodId);
@@ -1319,8 +1319,8 @@ export async function submitSinglePayrollTransfer(companyId, periodId, disbursem
     where: { id: periodId, companyId, deletedAt: null },
     select: { status: true, isActive: true },
   });
-  if (!payrollPeriod || payrollPeriod.status !== "FINALIZED" || payrollPeriod.isActive === false) {
-    throw new AppError("Individual salary transfers are available only for an active, finalized payroll period.", 409, { code: "MONNIFY_SINGLE_PAYROLL_NOT_FINALIZED" });
+  if (!payrollPeriod || !["FINALIZED", "PARTIALLY_PAID"].includes(payrollPeriod.status) || payrollPeriod.isActive === false) {
+    throw new AppError("Individual salary transfers are available only for an active, finalized payroll period with outstanding payments.", 409, { code: "MONNIFY_SINGLE_PAYROLL_NOT_FINALIZED" });
   }
   if (row.status === "FAILED" && row.provider === "MONNIFY" && !finalFailedStatuses.has(String(row.providerStatus || "").toUpperCase())) {
     throw new AppError("Monnify has not confirmed a final failure for this transfer. Refresh its original reference before retrying.", 409, { code: "MONNIFY_SINGLE_RETRY_UNVERIFIED" });

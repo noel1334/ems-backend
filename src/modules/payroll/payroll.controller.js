@@ -18,6 +18,8 @@ import {
   createStructure,
   finalizePayroll,
   reopenPayrollForCorrection,
+  listPayrollAdjustments,
+  approvePayrollAdjustment,
   listPayrollDisbursements,
   preparePayrollDisbursements,
   updatePayrollDisbursement,
@@ -156,6 +158,8 @@ export const employeeHistory = async (req, res) => {
 
 
 export const reopenForCorrection = async (req, res) => success(res, await reopenPayrollForCorrection(getCompanyId(req), req.params.id, req.user.userId, req.body.reason));
+export const listPeriodAdjustments = async (req, res) => success(res, await listPayrollAdjustments(getCompanyId(req), req.params.id));
+export const approvePeriodAdjustment = async (req, res) => success(res, await approvePayrollAdjustment(getCompanyId(req), req.params.id, req.params.adjustmentId, req.user.userId));
 export const listDisbursements = async (req, res) => success(res, await listPayrollDisbursements(getCompanyId(req), req.params.id));
 export const prepareDisbursements = async (req, res) => success(res, await preparePayrollDisbursements(getCompanyId(req), req.params.id, req.user.userId), 201);
 export const updateDisbursement = async (req, res) => success(res, await updatePayrollDisbursement(getCompanyId(req), req.params.disbursementId, req.user.userId, req.body));

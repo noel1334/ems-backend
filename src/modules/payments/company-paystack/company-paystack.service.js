@@ -219,7 +219,7 @@ async function preparePreview(companyId, periodId) {
   const connection = await requiredConnection(companyId);
   const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null } });
   if (!period) throw new AppError("Payroll period not found.", 404);
-  if (period.status !== "FINALIZED") throw new AppError("Only finalized payroll periods can be sent through the company Paystack account.", 409, { code: "PAYSTACK_PERIOD_NOT_FINALIZED" });
+  if (!["FINALIZED", "PARTIALLY_PAID"].includes(period.status)) throw new AppError("Only finalized payroll periods with outstanding employees can be sent through the company Paystack account.", 409, { code: "PAYSTACK_PERIOD_NOT_FINALIZED" });
   const rows = await prisma.payrollDisbursement.findMany({
     where: { companyId, periodId, status: "PENDING" },
     include: { employee: { include: { bankAccounts: { where: { isActive: true }, orderBy: [{ isPrimary: "desc" }, { updatedAt: "desc" }] } } }, payrollItem: { select: { id: true, netSalary: true, status: true } } },
@@ -737,8 +737,8 @@ export async function submitSinglePayrollTransfer(companyId, periodId, disbursem
     where: { id: periodId, companyId, deletedAt: null },
     select: { id: true, status: true, isActive: true },
   });
-  if (!period || period.status !== "FINALIZED" || period.isActive === false) {
-    throw new AppError("Individual salary transfers are available only for an active, finalized payroll period.", 409, { code: "PAYSTACK_SINGLE_PERIOD_NOT_FINALIZED" });
+  if (!period || !["FINALIZED", "PARTIALLY_PAID"].includes(period.status) || period.isActive === false) {
+    throw new AppError("Individual salary transfers are available only for an active, finalized payroll period with outstanding payments.", 409, { code: "PAYSTACK_SINGLE_PERIOD_NOT_FINALIZED" });
   }
 
   if (isUnsubmittedPendingRow) {

@@ -183,6 +183,18 @@ router.post(
 );
 
 router.get(
+  "/periods/:id/adjustments",
+  requirePermission("payroll", "runs", "READ"),
+  asyncHandler(controller.listPeriodAdjustments)
+);
+
+router.post(
+  "/periods/:id/adjustments/:adjustmentId/approve",
+  requirePermission("payroll", "runs", "APPROVE"),
+  asyncHandler(controller.approvePeriodAdjustment)
+);
+
+router.get(
   "/periods/:id/disbursements/batch",
   requirePermission("payroll", "runs", "READ"),
   asyncHandler(controller.getPayoutBatch)

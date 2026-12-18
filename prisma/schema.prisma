@@ -284,6 +284,7 @@ enum PayrollStatus {
   CALCULATED
   APPROVED
   FINALIZED
+  PARTIALLY_PAID
   PAID
   CANCELLED
 }
@@ -422,6 +423,8 @@ model Company {
   payrollPayoutWebhookEvents    PayrollPayoutWebhookEvent[]
   dailyBonusSetting             DailyBonusSetting?
   dailyBonusCatalog             DailyBonusCatalog[]
+  payrollCalculationVersions    PayrollCalculationVersion[]
+  payrollAdjustments             PayrollAdjustment[]
   dailyBonuses                   DailyBonus[]
   biometricRecords              BiometricRecord[]
   inventoryLocations            InventoryLocation[]
@@ -674,6 +677,7 @@ model Employee {
   inventoryTransactions         InventoryTransaction[]
   inventoryVerifications        InventoryVerification[]
   dailyBonuses                  DailyBonus[]
+  payrollAdjustments            PayrollAdjustment[]
 
   @@unique([companyId, employeeNumber])
   @@index([companyId])
@@ -1428,6 +1432,8 @@ model PayrollPeriod {
   payoutFundingRoute String?
   payoutProvider String?
   payoutRouteLockedAt DateTime?
+  currentCalculationVersion Int @default(1)
+  recalculationPending Boolean @default(false)
   createdAt     DateTime              @default(now())
   updatedAt     DateTime              @updatedAt
   company       Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
@@ -1435,6 +1441,9 @@ model PayrollPeriod {
   disbursements PayrollDisbursement[]
   payoutBatches PayrollPayoutBatch[]
   dailyBonuses  DailyBonus[]
+  calculationVersions PayrollCalculationVersion[]
+  adjustments PayrollAdjustment[] @relation("PayrollAdjustmentOrigin")
+  appliedAdjustments PayrollAdjustment[] @relation("PayrollAdjustmentAppliedPeriod")
 
   @@index([companyId, name])
   @@index([companyId, startDate, endDate])
@@ -1467,12 +1476,59 @@ model PayrollItem {
   salary          EmployeeSalary       @relation(fields: [salaryId], references: [id], onDelete: Restrict)
   lines           PayrollItemLine[]
   disbursement    PayrollDisbursement?
+  appliedAdjustments PayrollAdjustment[]
 
   @@unique([periodId, employeeId], name: "periodId_employeeId")
   @@index([companyId, status])
   @@index([employeeId])
   @@index([salaryId])
   @@map("payroll_items")
+}
+
+model PayrollCalculationVersion {
+  id          String        @id @default(uuid())
+  companyId   String
+  periodId    String
+  version     Int
+  reason      String?
+  snapshot    Json?
+  createdBy   String?
+  createdAt   DateTime      @default(now())
+  company     Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  period      PayrollPeriod @relation(fields: [periodId], references: [id], onDelete: Cascade)
+
+  @@unique([periodId, version])
+  @@index([companyId, periodId, createdAt])
+  @@map("payroll_calculation_versions")
+}
+
+model PayrollAdjustment {
+  id                    String                    @id @default(uuid())
+  companyId             String
+  employeeId            String
+  originPeriodId         String
+  sourceVersion          Int
+  appliedPeriodId        String?
+  appliedPayrollItemId   String?
+  amount                 Decimal                   @db.Decimal(18, 2)
+  adjustmentType         String
+  status                 String                    @default("OUTSTANDING")
+  reason                 String
+  createdBy              String?
+  approvedBy             String?
+  approvedAt             DateTime?
+  createdAt              DateTime                  @default(now())
+  updatedAt              DateTime                  @updatedAt
+  company                Company                   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employee               Employee                  @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  originPeriod           PayrollPeriod             @relation("PayrollAdjustmentOrigin", fields: [originPeriodId], references: [id], onDelete: Restrict)
+  appliedPeriod          PayrollPeriod?            @relation("PayrollAdjustmentAppliedPeriod", fields: [appliedPeriodId], references: [id], onDelete: SetNull)
+  appliedPayrollItem     PayrollItem?              @relation(fields: [appliedPayrollItemId], references: [id], onDelete: SetNull)
+
+  @@index([companyId, employeeId, status])
+  @@index([originPeriodId, employeeId, sourceVersion])
+  @@index([appliedPeriodId, status])
+  @@map("payroll_adjustments")
 }
 
 model PayrollDisbursement {

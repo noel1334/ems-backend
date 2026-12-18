@@ -7,7 +7,7 @@ import { writeAudit } from "../../common/utils/audit.js";
 const dateStart = (value) => new Date(`${value}T00:00:00.000Z`);
 const dateEnd = (value) => new Date(`${value}T23:59:59.999Z`);
 const decimalText = (value) => new Decimal(value ?? 0).toFixed(2);
-const lockedPayrollStatuses = ["PROCESSING", "CALCULATED", "APPROVED", "FINALIZED", "PAID"];
+const lockedPayrollStatuses = ["PROCESSING", "CALCULATED", "APPROVED", "FINALIZED", "PARTIALLY_PAID", "PAID"];
 
 const mapSettings = (row) => ({
   enabled: row.enabled,
@@ -91,18 +91,15 @@ const ensureDateIsNotLocked = async (tx, companyId, value) => {
   const start = dateStart(value);
   const end = dateEnd(value);
   const period = await tx.payrollPeriod.findFirst({
-    where: {
-      companyId,
-      deletedAt: null,
-      startDate: { lte: end },
-      endDate: { gte: start },
-      status: { in: lockedPayrollStatuses },
-    },
-    select: { id: true, name: true, status: true },
+    where: { companyId, deletedAt: null, startDate: { lte: end }, endDate: { gte: start }, status: { in: lockedPayrollStatuses } },
+    select: { id: true, name: true, status: true, recalculationPending: true },
   });
-  if (period) {
-    throw new AppError(`This date belongs to payroll period "${period.name}" which is already calculated or closed. Use a future payroll adjustment instead.`, 409);
+  if (!period) return;
+  if (period.status === "PROCESSING") {
+    throw new AppError(`Payroll period "${period.name}" is currently processing. Add the bonus after processing completes.`, 409);
   }
+  // Late bonuses are allowed for an already-reviewed/closed period. They remain
+  // unassigned until an authorized administrator reopens and recalculates payroll.
 };
 
 export const listDailyBonuses = async (companyId, query) => {

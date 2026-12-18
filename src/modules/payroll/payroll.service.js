@@ -23,6 +23,109 @@ const transactionOptions = {
 
 const money = (value) => new Decimal(value ?? 0);
 
+const PAYMENT_STATES_UNSAFE_FOR_RECALCULATION = new Set([
+  "PROCESSING", "SUBMITTED", "INITIATED", "UNKNOWN",
+  "REQUIRES_VERIFICATION", "REQUIRES_REVIEW",
+]);
+const PROVIDER_FINAL_FAILURE_STATES = new Set([
+  "FAILED", "REJECTED", "NOT_SUBMITTED", "EXPIRED", "REVERSED", "CANCELLED", "CANCELED", "BLOCKED", "ABANDONED",
+]);
+
+const assertPayrollHasNoUncertainTransfers = async (tx, companyId, periodId) => {
+  const disbursements = await tx.payrollDisbursement.findMany({
+    where: { companyId, periodId },
+    select: { id: true, status: true, providerTransferId: true, providerStatus: true },
+  });
+  const uncertain = disbursements.find((row) => {
+    const status = String(row.status || "").toUpperCase();
+    const providerStatus = String(row.providerStatus || "").toUpperCase();
+    if (PAYMENT_STATES_UNSAFE_FOR_RECALCULATION.has(status)) return true;
+    if (status === "PAID") return false;
+    if (row.providerTransferId && !PROVIDER_FINAL_FAILURE_STATES.has(providerStatus)) return true;
+    if (providerStatus && !PROVIDER_FINAL_FAILURE_STATES.has(providerStatus)) return true;
+    return false;
+  });
+  if (uncertain) {
+    throw new AppError("Payroll cannot be recalculated while a salary transfer is processing or has an uncertain provider outcome. Reconcile the original provider reference first.", 409, { disbursementId: uncertain.id, status: uncertain.status });
+  }
+  const [batch, monnifyBatch, paystackBatch] = await Promise.all([
+    tx.payrollPayoutBatch.findFirst({
+      where: { companyId, periodId, status: { in: ["PROCESSING", "SUBMITTING", "SUBMITTED", "REQUIRES_REVIEW"] } },
+      select: { id: true, status: true },
+    }),
+    tx.companyMonnifyBatch.findFirst({
+      where: { companyId, payrollPeriodId: periodId, providerStatus: { in: ["SUBMITTING", "SUBMISSION_UNKNOWN", "PENDING", "PENDING_AUTHORIZATION", "PENDING_BATCH_AUTHORIZATION", "OTP_EMAIL_DISPATCH_FAILED", "AWAITING_PROCESSING", "IN_PROGRESS"] } },
+      select: { id: true, batchReference: true, providerStatus: true },
+    }),
+    tx.companyPaystackBatch.findFirst({
+      where: { companyId, payrollPeriodId: periodId, providerStatus: { in: ["SUBMITTING", "SUBMISSION_UNKNOWN", "PENDING_AUTHORIZATION", "AWAITING_VERIFICATION", "PROCESSING", "PENDING", "AWAITING_AUTHORIZATION", "TEST_SUCCESS"] } },
+      select: { id: true, batchReference: true, providerStatus: true },
+    }),
+  ]);
+  if (batch) throw new AppError("Payroll cannot be recalculated while its payout batch is processing or requires review. Reconcile the batch before continuing.", 409, { batchId: batch.id, status: batch.status });
+  if (monnifyBatch) throw new AppError("Payroll cannot be recalculated while its Monnify batch is awaiting authorization, processing or reconciliation. Resolve the original batch reference first.", 409, { batchId: monnifyBatch.id, batchReference: monnifyBatch.batchReference, status: monnifyBatch.providerStatus });
+  if (paystackBatch) throw new AppError("Payroll cannot be recalculated while its Paystack batch is awaiting verification, processing or reconciliation. Resolve the original batch reference first.", 409, { batchId: paystackBatch.id, batchReference: paystackBatch.batchReference, status: paystackBatch.providerStatus });
+};
+
+const createPayrollRowsSnapshot = async (tx, companyId, periodId, version) => {
+  const rows = await tx.payrollItem.findMany({
+    where: { companyId, periodId },
+    include: { lines: true, disbursement: { select: { status: true, amount: true, provider: true, externalReference: true, providerTransferId: true, paidAt: true } } },
+    orderBy: { employeeId: "asc" },
+  });
+  return {
+    version,
+    capturedAt: new Date().toISOString(),
+    historicalSnapshot: true,
+    items: rows.map((row) => ({
+      employeeId: row.employeeId,
+      payrollItemId: row.id,
+      alreadyPaid: row.disbursement?.status === "PAID",
+      paidAmount: row.disbursement?.status === "PAID" ? money(row.disbursement.amount).toFixed(2) : null,
+      payment: row.disbursement ? {
+        status: row.disbursement.status,
+        provider: row.disbursement.provider,
+        externalReference: row.disbursement.externalReference,
+        providerTransferId: row.disbursement.providerTransferId,
+        paidAt: row.disbursement.paidAt?.toISOString?.() ?? null,
+      } : null,
+      basicSalary: money(row.basicSalary).toFixed(2),
+      totalEarnings: money(row.totalEarnings).toFixed(2),
+      totalDeductions: money(row.totalDeductions).toFixed(2),
+      unpaidDays: money(row.unpaidDays).toFixed(2),
+      unpaidDeduction: money(row.unpaidDeduction).toFixed(2),
+      grossSalary: money(row.grossSalary).toFixed(2),
+      netSalary: money(row.netSalary).toFixed(2),
+      status: row.status,
+      calculatedAt: row.calculatedAt?.toISOString?.() ?? null,
+      lines: row.lines.map((line) => ({ name: line.name, code: line.code, type: line.type, amount: money(line.amount).toFixed(2), taxable: line.taxable, pensionable: line.pensionable })),
+      adjustmentDue: "0.00",
+    })),
+  };
+};
+
+const settleAppliedAdjustments = async (tx, companyId, payrollItemId) => {
+  const pending = await tx.payrollAdjustment.findMany({
+    where: { companyId, appliedPayrollItemId: payrollItemId, status: "OUTSTANDING" },
+    select: { id: true, originPeriodId: true },
+  });
+  if (!pending.length) return;
+  await tx.payrollAdjustment.updateMany({
+    where: { companyId, id: { in: pending.map((row) => row.id) }, status: "OUTSTANDING" },
+    data: { status: "SETTLED" },
+  });
+  for (const originPeriodId of new Set(pending.map((row) => row.originPeriodId))) {
+    const [outstanding, paymentRows] = await Promise.all([
+      tx.payrollAdjustment.count({ where: { companyId, originPeriodId, status: "OUTSTANDING" } }),
+      tx.payrollDisbursement.findMany({ where: { companyId, periodId: originPeriodId }, select: { status: true } }),
+    ]);
+    if (outstanding === 0 && paymentRows.length > 0 && paymentRows.every((row) => row.status === "PAID")) {
+      await tx.payrollPeriod.update({ where: { id: originPeriodId }, data: { status: "PAID" } });
+      await tx.dailyBonus.updateMany({ where: { companyId, payrollPeriodId: originPeriodId, status: "APPROVED" }, data: { status: "PAID" } });
+    }
+  }
+};
+
 const dateOnly = (value) => {
   return startOfDay(new Date(`${value}T00:00:00`));
 };
@@ -568,7 +671,7 @@ export const deletePeriod = async (companyId, periodId, actorId = null, options 
   if (!period) throw new AppError("Payroll period not found.", 404);
 
   const canArchiveFinancialHistory = options?.canArchiveFinancialHistory === true;
-  const [itemCount, disbursementCount, batchCount, inFlightDisbursementCount, inFlightBatchCount] = await Promise.all([
+  const [itemCount, disbursementCount, batchCount, inFlightDisbursementCount, inFlightBatchCount, paidDisbursementCount, paidPayrollItemCount, inFlightMonnifyBatchCount, inFlightPaystackBatchCount] = await Promise.all([
     tx.payrollItem.count({ where: { companyId, periodId } }),
     tx.payrollDisbursement.count({ where: { companyId, periodId } }),
     tx.payrollPayoutBatch.count({ where: { companyId, periodId } }),
@@ -578,10 +681,18 @@ export const deletePeriod = async (companyId, periodId, actorId = null, options 
     tx.payrollPayoutBatch.count({
       where: { companyId, periodId, status: { in: ["PREPARED", "APPROVED", "PROCESSING", "SUBMITTING", "SUBMITTED", "REQUIRES_REVIEW", "PARTIAL", "FAILED"] } },
     }),
+    tx.payrollDisbursement.count({ where: { companyId, periodId, status: "PAID" } }),
+    tx.payrollItem.count({ where: { companyId, periodId, status: "PAID" } }),
+    tx.companyMonnifyBatch.count({ where: { companyId, payrollPeriodId: periodId, providerStatus: { in: ["SUBMITTING", "SUBMISSION_UNKNOWN", "PENDING", "PENDING_AUTHORIZATION", "PENDING_BATCH_AUTHORIZATION", "OTP_EMAIL_DISPATCH_FAILED", "AWAITING_PROCESSING", "IN_PROGRESS"] } } }),
+    tx.companyPaystackBatch.count({ where: { companyId, payrollPeriodId: periodId, providerStatus: { in: ["SUBMITTING", "SUBMISSION_UNKNOWN", "PENDING_AUTHORIZATION", "AWAITING_VERIFICATION", "PROCESSING", "PENDING", "AWAITING_AUTHORIZATION", "TEST_SUCCESS"] } } }),
   ]);
 
-  if (inFlightDisbursementCount || inFlightBatchCount || period.status === "PROCESSING") {
-    throw new AppError("This payroll period has pending, uncertain, or retryable payments. Resolve them before removing the period.", 409);
+  if (paidDisbursementCount > 0 || paidPayrollItemCount > 0 || period.status === "PAID" || period.status === "PARTIALLY_PAID") {
+    throw new AppError("This payroll contains at least one recorded paid employee. It cannot be deleted or archived. Keep the original payroll and use a controlled recalculation with outstanding adjustments instead.", 409, { paidDisbursementCount, paidPayrollItemCount });
+  }
+
+  if (inFlightDisbursementCount || inFlightBatchCount || inFlightMonnifyBatchCount || inFlightPaystackBatchCount || period.status === "PROCESSING") {
+    throw new AppError("This payroll period has pending, uncertain, or retryable payments/provider batches. Reconcile the original transfers before archiving the period.", 409, { inFlightDisbursementCount, inFlightBatchCount, inFlightMonnifyBatchCount, inFlightPaystackBatchCount });
   }
 
   const hasFinancialRecords = itemCount > 0 || disbursementCount > 0 || batchCount > 0;
@@ -790,9 +901,22 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
     }
     if (period.isActive === false) throw new AppError("Activate this payroll period before calculating payroll.", 409);
 
-    if (period.status === "APPROVED" || period.status === "FINALIZED") {
-      throw new AppError("This payroll period cannot be recalculated.", 400);
+    if (["APPROVED", "FINALIZED", "PARTIALLY_PAID", "PAID"].includes(period.status) && !period.recalculationPending) {
+      throw new AppError("Reopen this payroll with a documented correction reason before recalculating an approved, finalized or paid period.", 409);
     }
+
+    await assertPayrollHasNoUncertainTransfers(tx, companyId, periodId);
+    const existingItemCount = await tx.payrollItem.count({ where: { companyId, periodId } });
+    if (existingItemCount > 0 && !period.recalculationPending) {
+      const priorVersion = await tx.payrollCalculationVersion.findUnique({ where: { periodId_version: { periodId, version: Number(period.currentCalculationVersion || 1) } } });
+      if (priorVersion && !priorVersion.snapshot) {
+        const preservedSnapshot = await createPayrollRowsSnapshot(tx, companyId, periodId, priorVersion.version);
+        await tx.payrollCalculationVersion.update({ where: { id: priorVersion.id }, data: { snapshot: preservedSnapshot } });
+      }
+    }
+    const versionNumber = period.recalculationPending
+      ? Number(period.currentCalculationVersion || 1)
+      : (existingItemCount > 0 ? Number(period.currentCalculationVersion || 1) + 1 : Number(period.currentCalculationVersion || 1));
 
     await tx.payrollPeriod.update({
       where: {
@@ -803,14 +927,13 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
       },
     });
 
+    const previouslyIncludedEmployees = await tx.payrollItem.findMany({
+      where: { companyId, periodId }, select: { employeeId: true },
+    });
+    const payrollEmployeeIds = [...new Set(previouslyIncludedEmployees.map((row) => row.employeeId))];
     const employees = await tx.employee.findMany({
-      where: {
-        companyId,
-        employmentStatus: "ACTIVE",
-      },
-      select: {
-        id: true,
-      },
+      where: { companyId, OR: [{ employmentStatus: "ACTIVE" }, ...(payrollEmployeeIds.length ? [{ id: { in: payrollEmployeeIds } }] : [])] },
+      select: { id: true },
     });
 
     // Approved manual bonuses are attached to this payroll period once.
@@ -821,7 +944,7 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
       where: {
         companyId,
         bonusDate: { gte: period.startDate, lte: period.endDate },
-        status: { in: ["PENDING", "APPROVED"] },
+        status: { in: ["PENDING", "APPROVED", "PAID"] },
         OR: [{ payrollPeriodId: null }, { payrollPeriodId: period.id }],
       },
       select: { id: true, employeeId: true, bonusDate: true, amount: true, status: true, catalogName: true, isTaxable: true, isPensionable: true },
@@ -835,7 +958,7 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
       const dayKey = bonus.bonusDate.toISOString().slice(0, 10);
       if (!existingBonusDatesByEmployee.has(bonus.employeeId)) existingBonusDatesByEmployee.set(bonus.employeeId, new Set());
       existingBonusDatesByEmployee.get(bonus.employeeId).add(dayKey);
-      if (bonus.status === "APPROVED") {
+      if (["APPROVED", "PAID"].includes(bonus.status)) {
         if (!approvedManualBonusesByEmployee.has(bonus.employeeId)) approvedManualBonusesByEmployee.set(bonus.employeeId, []);
         approvedManualBonusesByEmployee.get(bonus.employeeId).push(bonus);
       }
@@ -865,6 +988,7 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
       throw new AppError(`Cannot calculate payroll: employee ${bonusEmployeeWithoutPayrollEligibility} has an approved daily bonus but is not in the active employee payroll population. Review the employee status before proceeding.`, 409);
     }
     const appliedManualBonusIds = [];
+    const calculationSnapshot = [];
 
     for (const employee of employees) {
       const salary = await getSalaryForPeriod(
@@ -889,13 +1013,12 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
           },
         },
       });
-
-      if (previous) {
-        await tx.payrollItem.delete({
-          where: {
-            id: previous.id,
-          },
-        });
+      const previousDisbursement = previous
+        ? await tx.payrollDisbursement.findUnique({ where: { payrollItemId: previous.id } })
+        : null;
+      const isAlreadyPaid = previousDisbursement?.status === "PAID";
+      if (previous?.status === "PAID" && !isAlreadyPaid) {
+        throw new AppError(`Employee ${employee.id} has a payroll item marked PAID but no matching confirmed paid disbursement. Reconcile the original payment record before recalculating.`, 409, { employeeId: employee.id, payrollItemId: previous.id, disbursementStatus: previousDisbursement?.status ?? null });
       }
 
       const basicSalary = money(salary.basicSalary);
@@ -964,6 +1087,25 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
         });
       }
 
+      // A previously paid employee must not have an older outstanding adjustment
+      // silently marked settled by this historical-period recalculation. Carry those
+      // prior adjustments into a later unpaid payroll instead.
+      const priorAdjustments = isAlreadyPaid ? [] : await tx.payrollAdjustment.findMany({
+        where: {
+          companyId, employeeId: employee.id, status: "OUTSTANDING",
+          originPeriodId: { not: period.id },
+          OR: [{ appliedPeriodId: null }, { appliedPeriodId: period.id }],
+        },
+        orderBy: { createdAt: "asc" },
+      });
+      const positivePriorAdjustments = priorAdjustments.filter((row) => row.adjustmentType === "EARNING");
+      const negativePriorAdjustments = priorAdjustments.filter((row) => row.adjustmentType === "DEDUCTION");
+      for (const adjustment of positivePriorAdjustments) {
+        const amount = money(adjustment.amount).abs();
+        totalEarnings = totalEarnings.plus(amount);
+        earningLines.push({ name: `Prior payroll correction (${adjustment.originPeriodId.slice(0, 8)})`, code: "PRIOR_PAYROLL_ADJUSTMENT", type: "EARNING", amount: amount.toFixed(2), taxable: true, pensionable: false });
+      }
+
       const grossSalary = basicSalary.plus(totalEarnings);
 
       let totalDeductions = new Decimal(0);
@@ -1016,39 +1158,79 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
         });
       }
 
+      for (const adjustment of negativePriorAdjustments) {
+        const amount = money(adjustment.amount).abs();
+        totalDeductions = totalDeductions.plus(amount);
+        deductionLines.push({ name: `Prior payroll recovery (${adjustment.originPeriodId.slice(0, 8)})`, code: "PRIOR_PAYROLL_ADJUSTMENT", type: "DEDUCTION", amount: amount.toFixed(2), taxable: false, pensionable: false });
+      }
+
       const unpaidDeduction = deductionLines
         .filter((line) => line.code === "UNPAID_ATTENDANCE")
         .reduce((total, line) => total.plus(line.amount), new Decimal(0));
 
       const netSalary = grossSalary.minus(totalDeductions);
+      if (netSalary.isNegative()) throw new AppError(`Payroll adjustment deductions exceed ${employee.id}'s available net salary. Review the outstanding recovery before finalizing.`, 409);
 
-      await tx.payrollItem.create({
-        data: {
-          companyId,
-          periodId,
-          employeeId: employee.id,
-          salaryId: salary.id,
+      const itemData = {
+        companyId, periodId, employeeId: employee.id, salaryId: salary.id,
+        basicSalary: basicSalary.toFixed(2), totalEarnings: totalEarnings.toFixed(2),
+        totalDeductions: totalDeductions.toFixed(2), unpaidDays: money(unpaidDays).toFixed(2),
+        unpaidDeduction: unpaidDeduction.toFixed(2), grossSalary: grossSalary.toFixed(2),
+        netSalary: netSalary.toFixed(2), status: "CALCULATED", approvedAt: null, calculatedAt: new Date(),
+      };
+      const allLines = [...earningLines, ...deductionLines];
+      let persistedItem = previous;
 
-          basicSalary: basicSalary.toFixed(2),
+      if (isAlreadyPaid) {
+        // The payment-linked payroll row is immutable. Only the new calculation snapshot and a signed adjustment change.
+        const paidRows = await tx.payrollDisbursement.findMany({ where: { companyId, periodId, employeeId: employee.id, status: "PAID" }, select: { amount: true } });
+        const alreadyPaid = paidRows.reduce((sum, row) => sum.plus(row.amount), new Decimal(0));
+        const delta = netSalary.minus(alreadyPaid).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        await tx.payrollAdjustment.updateMany({
+          where: { companyId, employeeId: employee.id, originPeriodId: period.id, status: { in: ["OUTSTANDING", "PENDING_APPROVAL"] }, appliedPeriodId: null },
+          data: { status: "SUPERSEDED" },
+        });
+        if (!delta.isZero()) {
+          await tx.payrollAdjustment.create({
+            data: { companyId, employeeId: employee.id, originPeriodId: period.id, sourceVersion: versionNumber, amount: delta.abs().toFixed(2), adjustmentType: delta.greaterThan(0) ? "EARNING" : "DEDUCTION", status: delta.lessThan(0) ? "PENDING_APPROVAL" : "OUTSTANDING", reason: delta.lessThan(0) ? "Negative difference from a revised payroll calculation. Requires payroll approver authorization before deduction from a future payroll." : "Additional amount owed from a revised payroll calculation; carry forward to a later payroll.", createdBy: actorId },
+          });
+        }
+      } else {
+        if (previousDisbursement && PAYMENT_STATES_UNSAFE_FOR_RECALCULATION.has(String(previousDisbursement.status || "").toUpperCase())) {
+          throw new AppError(`Cannot update ${employee.id}'s payroll amount while its transfer is ${previousDisbursement.status}. Reconcile the original transfer first.`, 409);
+        }
+        if (previous) {
+          await tx.payrollItemLine.deleteMany({ where: { payrollItemId: previous.id } });
+          persistedItem = await tx.payrollItem.update({
+            where: { id: previous.id },
+            data: { ...itemData, lines: { create: allLines } },
+          });
+        } else {
+          persistedItem = await tx.payrollItem.create({ data: { ...itemData, lines: { create: allLines } } });
+        }
+        if (previousDisbursement && ["PENDING", "FAILED"].includes(previousDisbursement.status)) {
+          await tx.payrollDisbursement.update({ where: { id: previousDisbursement.id }, data: { amount: netSalary.toFixed(2), updatedBy: actorId } });
+        }
+      }
 
-          totalEarnings: totalEarnings.toFixed(2),
-
-          totalDeductions: totalDeductions.toFixed(2),
-
-          unpaidDays: money(unpaidDays).toFixed(2),
-
-          unpaidDeduction: unpaidDeduction.toFixed(2),
-
-          grossSalary: grossSalary.toFixed(2),
-
-          netSalary: netSalary.toFixed(2),
-
-          status: "CALCULATED",
-
-          lines: {
-            create: [...earningLines, ...deductionLines],
-          },
-        },
+      for (const adjustment of priorAdjustments) {
+        await tx.payrollAdjustment.update({ where: { id: adjustment.id }, data: { appliedPeriodId: period.id, appliedPayrollItemId: persistedItem.id, ...(isAlreadyPaid ? { status: "SETTLED" } : {}) } });
+      }
+      calculationSnapshot.push({
+        employeeId: employee.id, payrollItemId: persistedItem.id, alreadyPaid: isAlreadyPaid,
+        paidAmount: isAlreadyPaid ? String(previousDisbursement.amount) : null,
+        payment: previousDisbursement ? {
+          status: previousDisbursement.status,
+          provider: previousDisbursement.provider,
+          externalReference: previousDisbursement.externalReference,
+          providerTransferId: previousDisbursement.providerTransferId,
+          paidAt: previousDisbursement.paidAt?.toISOString?.() ?? null,
+        } : null,
+        basicSalary: basicSalary.toFixed(2), totalEarnings: totalEarnings.toFixed(2),
+        totalDeductions: totalDeductions.toFixed(2), unpaidDays: money(unpaidDays).toFixed(2),
+        unpaidDeduction: unpaidDeduction.toFixed(2), grossSalary: grossSalary.toFixed(2),
+        netSalary: netSalary.toFixed(2), lines: allLines.map((line) => ({ ...line, amount: String(line.amount) })),
+        adjustmentDue: isAlreadyPaid ? netSalary.minus(money(previousDisbursement.amount)).toFixed(2) : "0.00",
       });
     }
 
@@ -1059,21 +1241,20 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
       });
     }
 
+    const snapshot = {
+      version: versionNumber,
+      calculatedAt: new Date().toISOString(),
+      items: calculationSnapshot,
+    };
+    await tx.payrollCalculationVersion.upsert({
+      where: { periodId_version: { periodId: period.id, version: versionNumber } },
+      create: { companyId, periodId: period.id, version: versionNumber, reason: period.recalculationPending ? "Controlled payroll recalculation" : (existingItemCount ? "Payroll recalculated before finalization" : "Initial payroll calculation"), snapshot, createdBy: actorId },
+      update: { snapshot, createdBy: actorId },
+    });
     return tx.payrollPeriod.update({
-      where: {
-        id: period.id,
-      },
-      data: {
-        status: "CALCULATED",
-      },
-      include: {
-        items: {
-          include: {
-            employee: true,
-            lines: true,
-          },
-        },
-      },
+      where: { id: period.id },
+      data: { status: "CALCULATED", currentCalculationVersion: versionNumber, recalculationPending: false },
+      include: { items: { include: { employee: true, lines: true, disbursement: true } } },
     });
   }, transactionOptions);
 };
@@ -1093,15 +1274,12 @@ export const approvePayroll = async (companyId, periodId, actorId) => {
     }
     if (period.isActive === false) throw new AppError("Activate this payroll period before approving payroll.", 409);
 
-    if (period.status !== "CALCULATED") {
-      throw new AppError("Only calculated payroll can be approved.", 400);
+    if (period.status !== "CALCULATED" || period.recalculationPending) {
+      throw new AppError("Complete the current payroll calculation before approval.", 400);
     }
 
     await tx.payrollItem.updateMany({
-      where: {
-        companyId,
-        periodId,
-      },
+      where: { companyId, periodId, status: { not: "PAID" } },
       data: {
         status: "APPROVED",
         approvedAt: new Date(),
@@ -1145,18 +1323,22 @@ export const finalizePayroll = async (companyId, periodId, actorId) => {
     }
 
     await tx.payrollItem.updateMany({
-      where: {
-        companyId,
-        periodId,
-      },
-      data: {
-        status: "FINALIZED",
-      },
+      where: { companyId, periodId, status: { not: "PAID" } },
+      data: { status: "FINALIZED" },
     });
 
+    const [existingPayments, outstandingAdjustments] = await Promise.all([
+      tx.payrollDisbursement.findMany({ where: { companyId, periodId }, select: { status: true } }),
+      tx.payrollAdjustment.count({ where: { companyId, originPeriodId: periodId, status: "OUTSTANDING" } }),
+    ]);
+    const hasPaidEmployees = existingPayments.some((row) => row.status === "PAID");
+    const allEmployeesPaid = existingPayments.length > 0 && existingPayments.every((row) => row.status === "PAID");
+    const nextPeriodStatus = allEmployeesPaid
+      ? (outstandingAdjustments > 0 ? "PARTIALLY_PAID" : "PAID")
+      : (hasPaidEmployees ? "PARTIALLY_PAID" : "FINALIZED");
     const finalizedPeriod = await tx.payrollPeriod.update({
       where: { id: periodId },
-      data: { status: "FINALIZED" },
+      data: { status: nextPeriodStatus },
       include: {
         items: {
           include: {
@@ -1181,15 +1363,13 @@ export const getPeriod = async (companyId, periodId) => {
     include: {
       items: {
         include: {
-          employee: true,
-          lines: true,
-          salary: {
-            include: {
-              structure: true,
-            },
-          },
+          employee: true, lines: true, disbursement: true,
+          salary: { include: { structure: true } },
         },
       },
+      calculationVersions: { orderBy: { version: "desc" }, take: 10 },
+      adjustments: { where: { status: { in: ["OUTSTANDING", "PENDING_APPROVAL"] } }, include: { employee: true }, orderBy: { createdAt: "desc" } },
+      appliedAdjustments: { include: { employee: true, originPeriod: { select: { id: true, name: true } } }, orderBy: { createdAt: "desc" } },
     },
   });
 
@@ -1232,9 +1412,9 @@ export { getCompanyId };
 
 
 /**
- * Reopen an approved/finalized payroll for correction before any disbursement is prepared.
- * A reason is mandatory and the transition is audit-logged. Paid/partially paid payroll
- * is never reopened; use a separate adjustment in a future payroll instead.
+ * Reopen a reviewed payroll for a new immutable calculation version.
+ * Paid transfers are preserved; revised differences become future payroll adjustments.
+ * Any transfer with an uncertain provider outcome blocks reopening until reconciled.
  */
 export const reopenPayrollForCorrection = async (companyId, periodId, actorId, reason) => {
   const normalizedReason = String(reason ?? "").trim();
@@ -1243,27 +1423,67 @@ export const reopenPayrollForCorrection = async (companyId, periodId, actorId, r
   return prisma.$transaction(async (tx) => {
     const period = await tx.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null } });
     if (!period) throw new AppError("Payroll period not found.", 404);
-    if (!["APPROVED", "FINALIZED"].includes(period.status)) {
-      throw new AppError("Only approved or finalized payroll can be reopened for correction.", 400);
+    if (!["APPROVED", "FINALIZED", "PAID", "PARTIALLY_PAID"].includes(period.status)) {
+      throw new AppError("Only approved, finalized or paid payroll can be reopened for a documented recalculation.", 400);
     }
-    const existingDisbursements = await tx.payrollDisbursement.count({ where: { companyId, periodId } });
-    if (existingDisbursements > 0) {
-      throw new AppError("This payroll already has a disbursement batch. Do not edit paid or prepared payroll; record a correction in the next payroll instead.", 409);
-    }
+    await assertPayrollHasNoUncertainTransfers(tx, companyId, periodId);
+    const appliedAdjustment = await tx.payrollAdjustment.findFirst({
+      where: { originPeriodId: periodId, companyId, appliedPeriodId: { not: null }, status: { in: ["OUTSTANDING", "SETTLED"] } },
+      select: { id: true, employeeId: true },
+    });
+    if (appliedAdjustment) throw new AppError("This payroll already has an adjustment applied to a later payroll. Its history is locked; create a new corrective adjustment instead.", 409, { adjustmentId: appliedAdjustment.id });
 
+    const currentVersion = Number(period.currentCalculationVersion || 1);
+    const currentVersionRow = await tx.payrollCalculationVersion.findUnique({ where: { periodId_version: { periodId, version: currentVersion } } });
+    if (currentVersionRow && !currentVersionRow.snapshot) {
+      const preservedSnapshot = await createPayrollRowsSnapshot(tx, companyId, periodId, currentVersion);
+      await tx.payrollCalculationVersion.update({ where: { id: currentVersionRow.id }, data: { snapshot: preservedSnapshot } });
+    }
+    const nextVersion = currentVersion + 1;
+    await tx.payrollCalculationVersion.create({
+      data: { companyId, periodId, version: nextVersion, reason: normalizedReason, snapshot: Prisma.DbNull, createdBy: actorId },
+    });
     await tx.payrollItem.updateMany({
-      where: { companyId, periodId },
+      where: { companyId, periodId, status: { not: "PAID" } },
       data: { status: "CALCULATED", approvedAt: null },
     });
-    await tx.dailyBonus.updateMany({
-      where: { companyId, payrollPeriodId: periodId, status: "PAID" },
-      data: { status: "APPROVED" },
+    // A prepared but not submitted batch can be refreshed against the recalculated amounts.
+    await tx.payrollPayoutBatch.updateMany({
+      where: { companyId, periodId, status: { in: ["PREPARED", "APPROVED", "FAILED", "PARTIAL"] } },
+      data: { status: "PREPARED", preparationFingerprint: null, previewedAt: null, approvedBy: null, approvedAt: null, employeeCount: 0, salaryAmount: "0.00", estimatedFeeAmount: "0.00", reservedAmount: "0.00", validationResults: Prisma.DbNull },
     });
-    const updated = await tx.payrollPeriod.update({ where: { id: periodId }, data: { status: "CALCULATED" } });
+    const updated = await tx.payrollPeriod.update({
+      where: { id: periodId },
+      data: { status: "CALCULATED", currentCalculationVersion: nextVersion, recalculationPending: true },
+    });
     await writeAudit(tx, {
-      companyId, actorUserId: actorId, action: "UPDATE", module: "payroll",
-      resource: "payroll_period", resourceId: periodId,
-      metadata: { event: "REOPENED_FOR_CORRECTION", previousStatus: period.status, reason: normalizedReason },
+      companyId, actorUserId: actorId, action: "UPDATE", module: "payroll", resource: "payroll_period", resourceId: periodId,
+      metadata: { event: "REOPENED_FOR_VERSIONED_RECALCULATION", previousStatus: period.status, previousVersion: period.currentCalculationVersion, nextVersion, reason: normalizedReason, paidDisbursementsPreserved: true },
+    });
+    return updated;
+  }, transactionOptions);
+};
+
+export const listPayrollAdjustments = async (companyId, periodId) => {
+  const period = await prisma.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null }, select: { id: true } });
+  if (!period) throw new AppError("Payroll period not found.", 404);
+  return prisma.payrollAdjustment.findMany({ where: { companyId, originPeriodId: periodId }, include: { employee: { select: { id: true, employeeNumber: true, firstName: true, lastName: true } }, appliedPeriod: { select: { id: true, name: true, status: true } } }, orderBy: { createdAt: "desc" } });
+};
+
+export const approvePayrollAdjustment = async (companyId, periodId, adjustmentId, actorId) => {
+  return prisma.$transaction(async (tx) => {
+    const adjustment = await tx.payrollAdjustment.findFirst({
+      where: { id: adjustmentId, companyId, originPeriodId: periodId, adjustmentType: "DEDUCTION", status: "PENDING_APPROVAL", appliedPeriodId: null },
+      include: { employee: { select: { id: true, employeeNumber: true, firstName: true, lastName: true } }, originPeriod: { select: { id: true, name: true } } },
+    });
+    if (!adjustment) throw new AppError("Pending payroll recovery adjustment not found or already actioned.", 404);
+    const updated = await tx.payrollAdjustment.update({
+      where: { id: adjustment.id },
+      data: { status: "OUTSTANDING", approvedBy: actorId, approvedAt: new Date() },
+    });
+    await writeAudit(tx, {
+      companyId, actorUserId: actorId, action: "APPROVE", module: "payroll", resource: "payroll_adjustment", resourceId: adjustment.id,
+      metadata: { employeeId: adjustment.employeeId, originPeriodId: periodId, amount: money(adjustment.amount).toFixed(2), adjustmentType: adjustment.adjustmentType, approvedForFuturePayroll: true },
     });
     return updated;
   }, transactionOptions);
@@ -1285,12 +1505,14 @@ export const preparePayrollDisbursements = async (companyId, periodId, actorId) 
     const period = await tx.payrollPeriod.findFirst({ where: { id: periodId, companyId, deletedAt: null } });
     if (!period) throw new AppError("Payroll period not found.", 404);
     if (period.isActive === false) throw new AppError("Activate this payroll period before preparing payments.", 409);
-    if (period.status !== "FINALIZED") throw new AppError("Only finalized payroll can be prepared for disbursement.", 400);
+    if (!['FINALIZED', 'PARTIALLY_PAID'].includes(period.status)) throw new AppError("Only finalized payroll with unpaid employees can be prepared for disbursement.", 400);
 
-    const existing = await tx.payrollDisbursement.count({ where: { companyId, periodId } });
-    if (existing > 0) throw new AppError("A disbursement batch already exists for this payroll period.", 409);
-    const items = await tx.payrollItem.findMany({ where: { companyId, periodId, status: "FINALIZED" }, orderBy: { employeeId: "asc" } });
-    if (!items.length) throw new AppError("There are no finalized payroll items to disburse.", 400);
+    const items = await tx.payrollItem.findMany({ where: { companyId, periodId, status: "FINALIZED", disbursement: null }, orderBy: { employeeId: "asc" } });
+    if (!items.length) {
+      const existingRows = await tx.payrollDisbursement.findMany({ where: { companyId, periodId }, include: disbursementInclude, orderBy: { createdAt: "asc" } });
+      if (existingRows.length) return existingRows;
+      throw new AppError("There are no finalized unpaid payroll items to disburse.", 400);
+    }
     const negative = items.find((item) => money(item.netSalary).isNegative());
     if (negative) throw new AppError("Payroll contains a negative net salary. Correct the payroll before preparing payments.", 400, { employeeId: negative.employeeId });
     const payable = items.filter((item) => money(item.netSalary).greaterThan(0));
@@ -1322,7 +1544,7 @@ export const updatePayrollDisbursement = async (companyId, disbursementId, actor
       throw new AppError("Provider-managed salary transfers cannot be manually reconciled or retried. Verify the transfer status first and inspect the provider dashboard for failures.", 409);
     }
     const period = await tx.payrollPeriod.findFirst({ where: { id: record.periodId, companyId, deletedAt: null } });
-    if (!period || !["FINALIZED", "PAID"].includes(period.status)) throw new AppError("Disbursement is not available for this payroll status.", 409);
+    if (!period || !["FINALIZED", "PARTIALLY_PAID", "PAID"].includes(period.status)) throw new AppError("Disbursement is not available for this payroll status.", 409);
 
     const updated = await tx.payrollDisbursement.update({
       where: { id: record.id },
@@ -1335,14 +1557,22 @@ export const updatePayrollDisbursement = async (companyId, disbursementId, actor
       },
       include: disbursementInclude,
     });
+    if (status === "PAID") {
+      await tx.payrollItem.updateMany({ where: { id: record.payrollItemId, companyId }, data: { status: "PAID" } });
+      await settleAppliedAdjustments(tx, companyId, record.payrollItemId);
+    }
     const all = await tx.payrollDisbursement.findMany({ where: { companyId, periodId: record.periodId }, select: { status: true } });
-    if (all.length > 0 && all.every((row) => row.status === "PAID")) {
-      await tx.payrollPeriod.update({ where: { id: record.periodId }, data: { status: "PAID" } });
-      await tx.payrollItem.updateMany({ where: { companyId, periodId: record.periodId }, data: { status: "PAID" } });
-      await tx.dailyBonus.updateMany({ where: { companyId, payrollPeriodId: record.periodId, status: "APPROVED" }, data: { status: "PAID" } });
-    } else if (period.status === "PAID") {
-      await tx.payrollPeriod.update({ where: { id: record.periodId }, data: { status: "FINALIZED" } });
-      await tx.dailyBonus.updateMany({ where: { companyId, payrollPeriodId: record.periodId, status: "PAID" }, data: { status: "APPROVED" } });
+    const outstandingAdjustments = await tx.payrollAdjustment.count({ where: { companyId, originPeriodId: record.periodId, status: "OUTSTANDING" } });
+    const allPaid = all.length > 0 && all.every((row) => row.status === "PAID");
+    if (allPaid) {
+      await tx.payrollPeriod.update({ where: { id: record.periodId }, data: { status: outstandingAdjustments ? "PARTIALLY_PAID" : "PAID" } });
+      await tx.payrollItem.updateMany({ where: { companyId, periodId: record.periodId, status: { not: "PAID" } }, data: { status: "PAID" } });
+      if (!outstandingAdjustments) await tx.dailyBonus.updateMany({ where: { companyId, payrollPeriodId: record.periodId, status: "APPROVED" }, data: { status: "PAID" } });
+    } else if (all.some((row) => row.status === "PAID")) {
+      await tx.payrollPeriod.update({ where: { id: record.periodId }, data: { status: "PARTIALLY_PAID" } });
+    } else if (period.status === "PAID" || period.status === "PARTIALLY_PAID") {
+      const hasPaidEmployee = all.some((row) => row.status === "PAID");
+      await tx.payrollPeriod.update({ where: { id: record.periodId }, data: { status: hasPaidEmployee ? "PARTIALLY_PAID" : "FINALIZED" } });
     }
     await writeAudit(tx, { companyId, actorUserId: actorId, action: "UPDATE", module: "payroll", resource: "payroll_disbursement", resourceId: record.id, metadata: { previousStatus: record.status, status, externalReference: status === "PAID" ? reference : undefined, note: note || undefined } });
     return updated;
