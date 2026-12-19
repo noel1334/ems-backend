@@ -1,7 +1,7 @@
 import prisma from "../../config/database.js";
 import { AppError } from "../../common/errors/AppError.js";
 import { hashPassword } from "../../common/utils/crypto.js";
-import { isTenantAssignablePermission } from "../rbac/rbac.policy.js";
+import { isBuiltInEmployeeRole, isTenantAssignablePermission } from "../rbac/rbac.policy.js";
 import {
     createUser,
     createManyUserRoles,
@@ -82,32 +82,18 @@ const validateRoles = async (
         const allowedPermissionIds = new Set(actor.roles
             .filter(({ role }) => role.scope === "COMPANY" && role.companyId === companyId)
             .flatMap(({ role }) => role.permissions.filter(({ permission }) => isTenantAssignablePermission(permission)).map(({ permissionId }) => permissionId)));
-        // The built-in EMPLOYEE role is a safe baseline role that Company Admins
-        // must be able to assign when creating/linking employee login accounts.
-        // Its published permission set is deliberately self-scoped: dashboard
-        // read, self-service read/update, and confirmation of the employee's own
-        // inventory transaction (the /inventory/me endpoint enforces ownership).
-        // These permissions do not delegate company-wide administrative access.
-        const employeeBaselinePermissions = new Set([
-            "dashboard|dashboard|READ",
-            "self|self|READ",
-            "self|self|UPDATE",
-            "inventory|transactions|APPROVE",
-        ]);
-
         for (const role of roles) {
+            // Employee is a fixed, least-privilege role. Its self-service grants
+            // are intentionally absent from administrator roles; they apply to
+            // the assigned employee's own records and are guarded by /me APIs.
+            // All other roles remain subject to strict permission delegation.
+            if (isBuiltInEmployeeRole(role, companyId)) continue;
+
             const rolePermissionRows = await tx.rolePermission.findMany({
                 where: { roleId: role.id, permission: { isActive: true } },
                 select: { permissionId: true, permission: true },
             });
-            const requiresDelegation = rolePermissionRows.filter(({ permission }) => {
-                if (!isTenantAssignablePermission(permission)) return false;
-                const permissionKey = `${permission.module}|${permission.resource}|${permission.action}`;
-                const isEmployeeBaseline = String(role.name).toUpperCase() === "EMPLOYEE"
-                    && employeeBaselinePermissions.has(permissionKey);
-                return !isEmployeeBaseline;
-            });
-            if (requiresDelegation.some(({ permissionId }) => !allowedPermissionIds.has(permissionId))) {
+            if (rolePermissionRows.filter(({ permission }) => isTenantAssignablePermission(permission)).some(({ permissionId }) => !allowedPermissionIds.has(permissionId))) {
                 throw new AppError(`You are not allowed to assign the ${role.name} role because it grants permissions you do not hold`, 403, "ROLE_GRANT_NOT_ALLOWED");
             }
         }

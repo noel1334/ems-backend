@@ -38,3 +38,20 @@ export function isTenantAssignablePermission(permission) {
 export function isGrantableToTenant(permission) {
   return isTenantAssignablePermission(permission);
 }
+
+/**
+ * The built-in Employee role is a fixed, least-privilege tenant role. Its
+ * self-service permissions are intentionally not held by administrators,
+ * because those permissions authorize the employee's own /me resources.
+ * Company-scoped role lookup and reserved-name protection ensure this cannot
+ * be used to delegate a custom or platform role.
+ */
+export function isBuiltInEmployeeRole(role, companyId) {
+  return Boolean(
+    role &&
+    role.name === "EMPLOYEE" &&
+    role.scope === "COMPANY" &&
+    role.companyId === companyId &&
+    role.isActive === true
+  );
+}
