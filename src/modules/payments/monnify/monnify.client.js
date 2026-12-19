@@ -119,7 +119,8 @@ export const monnifyEndpoints = {
   authorizeSingle: (connection, reference, authorizationCode) => monnifyRequest(connection, "POST", "/api/v2/disbursements/single/validate-otp", { data: { reference, authorizationCode } }),
   singleStatus: (connection, reference) => monnifyRequest(connection, "GET", "/api/v2/disbursements/single/summary", { params: { reference } }),
   authorizeBatch: (connection, reference, authorizationCode) => monnifyRequest(connection, "POST", "/api/v2/disbursements/batch/validate-otp", { data: { reference, authorizationCode } }),
-  resendBatchOtp: (connection, reference) => monnifyRequest(connection, "POST", "/api/v2/disbursements/single/resend-otp", { data: { reference } }),
+  // Bulk payroll authorization has its own resend endpoint and payload. Do not use the single-transfer resend route here.
+  resendBatchOtp: (connection, batchReference) => monnifyRequest(connection, "POST", "/api/v2/disbursements/batch/resend-otp", { data: { batchReference } }),
   batchStatus: async (connection, reference) => {
     try {
       // Current Monnify documentation: GET /disbursements/bulk/summary?batchReference=...

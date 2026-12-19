@@ -520,7 +520,17 @@ const payrollSnapshotFingerprint = (rows) => crypto.createHash("sha256").update(
 })).sort((a, b) => a.id.localeCompare(b.id)))).digest("hex");
 
 const payrollDisbursementRows = (companyId, periodId) => prisma.payrollDisbursement.findMany({
-  where: { companyId, periodId, status: "PENDING", provider: null },
+  // A new bulk attempt may include only unsubmitted rows or rows whose previous
+  // Monnify attempt was reconciled to a final failure/expiry. PAID and PROCESSING
+  // rows are deliberately excluded so retries can never resend a successful salary.
+  where: {
+    companyId,
+    periodId,
+    OR: [
+      { status: "PENDING", provider: null },
+      { status: "FAILED", provider: "MONNIFY", providerStatus: { in: ["FAILED", "EXPIRED", "REVERSED"] } },
+    ],
+  },
   include: {
     employee: {
       select: {
@@ -569,6 +579,8 @@ async function buildPayrollPreview(companyId, periodId) {
       employeeId: row.employeeId,
       employeeName,
       employeeNumber: row.employee?.employeeNumber || null,
+      retryFromPreviousBatch: row.status === "FAILED" && row.provider === "MONNIFY",
+      previousTransferReference: row.status === "FAILED" && row.provider === "MONNIFY" ? row.externalReference || null : null,
       bankName: bankAccount?.bankName || "Not provided",
       accountLast4: bankAccount?.accountNumber ? String(bankAccount.accountNumber).slice(-4) : null,
       amount: Number.isFinite(amount) ? amount : 0,
@@ -667,6 +679,7 @@ async function buildPayrollPreview(companyId, periodId) {
     validCount: valid.length,
     blockedCount,
     retryRequiredCount: employees.filter((employee) => employee.status === "RETRY_REQUIRED").length,
+    retryCandidateCount: employees.filter((employee) => employee.retryFromPreviousBatch).length,
     validatedSalaryTotal: Number(validatedSalaryTotal.toFixed(2)),
     requiredProviderBalance: Number(validatedSalaryTotal.toFixed(2)),
     estimatedFeeTotal: null,
@@ -754,9 +767,17 @@ const assertNoUnresolvedMonnifyBatch = async (tx, companyId, periodId) => {
   });
 
   for (const prior of priorBatches) {
+    const priorStatus = String(prior.providerStatus || "").toUpperCase();
+    if (["SUBMITTING", "SUBMISSION_UNKNOWN"].includes(priorStatus)) {
+      throw new AppError(
+        `Payroll already has a Monnify batch ${prior.batchReference} whose provider submission outcome is not confirmed (${priorStatus}). Reconcile that exact reference before any retry.`,
+        409,
+        { code: "MONNIFY_BATCH_SUBMISSION_UNRESOLVED", details: { batchId: prior.id, batchReference: prior.batchReference, providerStatus: priorStatus } },
+      );
+    }
     const priorError = prior.providerResponse?.error || {};
     const priorProviderCode = String(priorError.providerCode || "").toUpperCase();
-    const explicitlyRejectedByPost = String(prior.providerStatus || "").toUpperCase() === "SUBMISSION_REJECTED"
+    const explicitlyRejectedByPost = priorStatus === "SUBMISSION_REJECTED"
       && priorError.providerResponse?.requestSuccessful === false
       && DEFINITIVE_MONNIFY_REJECTION_CODES.has(priorProviderCode);
     if (explicitlyRejectedByPost) continue;
@@ -929,20 +950,66 @@ export async function submitPayroll(companyId, periodId, userId, previewFingerpr
         where: { id: savedBatch.id },
         data: { providerStatus: status, providerResponse: { response, _emsTransactionMap: transactionMap } },
       });
-      await Promise.all(transactions.map((transaction) => tx.payrollDisbursement.updateMany({
-        where: { id: transaction.disbursementId, companyId, periodId, status: "PENDING", provider: null },
-        data: {
-          status: "PROCESSING",
-          fundingRoute: "DIRECT_PROVIDER",
-          method: "MONNIFY_BULK_TRANSFER",
+      for (const transaction of transactions) {
+        const existing = await tx.payrollDisbursement.findFirst({
+          where: { id: transaction.disbursementId, companyId, periodId },
+          select: { id: true, status: true, provider: true, providerStatus: true, providerTransferId: true, externalReference: true, providerResponse: true, failureReason: true },
+        });
+        const isNewPending = existing?.status === "PENDING" && existing?.provider == null;
+        const isConfirmedMonnifyFailure = existing?.status === "FAILED"
+          && existing?.provider === "MONNIFY"
+          && ["FAILED", "EXPIRED", "REVERSED"].includes(String(existing?.providerStatus || "").toUpperCase());
+        if (!isNewPending && !isConfirmedMonnifyFailure) {
+          throw new AppError(
+            "A payroll employee changed after batch preview. The batch cannot attach a transfer to a paid, processing or unresolved employee. Reconcile and preview again.",
+            409,
+            { code: "MONNIFY_BATCH_ROW_NOT_RETRYABLE", details: { disbursementId: transaction.disbursementId, status: existing?.status || null, providerStatus: existing?.providerStatus || null } },
+          );
+        }
+        const oldResponse = existing?.providerResponse && typeof existing.providerResponse === "object" ? existing.providerResponse : {};
+        const priorAttempts = Array.isArray(oldResponse.previousAttempts) ? oldResponse.previousAttempts : [];
+        const previousAttempt = isConfirmedMonnifyFailure && (existing.externalReference || existing.providerTransferId) ? {
           provider: "MONNIFY",
-          providerTransferId: batchReference,
-          providerStatus: status,
-          externalReference: transaction.reference,
-          providerResponse: { batchReference, status, environment: connection.environment },
-          failureReason: null,
-        },
-      })));
+          batchReference: existing.providerTransferId || null,
+          transferReference: existing.externalReference || null,
+          status: existing.status,
+          providerStatus: existing.providerStatus,
+          failureReason: existing.failureReason || null,
+          providerResponse: oldResponse,
+          recordedAt: new Date().toISOString(),
+        } : null;
+        const updated = await tx.payrollDisbursement.updateMany({
+          where: {
+            id: transaction.disbursementId,
+            companyId,
+            periodId,
+            OR: [
+              { status: "PENDING", provider: null },
+              { status: "FAILED", provider: "MONNIFY", providerStatus: { in: ["FAILED", "EXPIRED", "REVERSED"] } },
+            ],
+          },
+          data: {
+            status: "PROCESSING",
+            fundingRoute: "DIRECT_PROVIDER",
+            method: "MONNIFY_BULK_TRANSFER",
+            provider: "MONNIFY",
+            providerTransferId: batchReference,
+            providerStatus: status,
+            externalReference: transaction.reference,
+            providerResponse: {
+              batchReference,
+              status,
+              environment: connection.environment,
+              retryAttempt: Boolean(previousAttempt),
+              previousAttempts: previousAttempt ? [...priorAttempts, previousAttempt].slice(-20) : priorAttempts,
+            },
+            failureReason: null,
+          },
+        });
+        if (updated.count !== 1) {
+          throw new AppError("A payroll employee was claimed by another payment operation. Stop and reconcile the current batch before continuing.", 409, { code: "MONNIFY_BATCH_ROW_ALREADY_CLAIMED", details: { disbursementId: transaction.disbursementId } });
+        }
+      }
       await Promise.all(transactions.filter((transaction) => transaction.bankAccountId).map((transaction) => tx.employeeBankAccount.updateMany({
         where: { id: transaction.bankAccountId },
         data: { monnifyBankCode: transaction.bankCode, monnifyVerifiedAt: new Date(), accountName: transaction.accountName },
@@ -996,6 +1063,28 @@ export async function refreshPayrollBatch(companyId, batchId) {
   const storedMap = normalizeMonnifyTransactionMap(batch.providerResponse);
   const mappedRows = Object.entries(storedMap).filter(([reference, disbursementId]) =>
     typeof reference === "string" && typeof disbursementId === "string");
+  const mappedDisbursementIds = [...new Set(mappedRows.map(([, disbursementId]) => disbursementId))];
+  if (mappedDisbursementIds.length) {
+    const laterAttempt = await prisma.payrollDisbursement.findFirst({
+      where: { companyId, id: { in: mappedDisbursementIds }, provider: "MONNIFY", providerTransferId: { not: batch.batchReference } },
+      select: { id: true, providerTransferId: true },
+    });
+    if (laterAttempt) {
+      const priorReconciliation = batch.providerResponse?.reconciliation;
+      if (priorReconciliation?.fullyReconciled === true) {
+        return {
+          batchReference: batch.batchReference,
+          environment: batch.environment,
+          status: batch.providerStatus,
+          reconciledTransactions: Number(priorReconciliation.reconciledTransactions || batch.totalTransactions || 0),
+          pendingTransactions: 0,
+          historicalBatch: true,
+          note: "This batch was fully reconciled before a later retry. Its historical references are preserved; refresh the newest batch to inspect the current employee payment attempt.",
+        };
+      }
+      throw new AppError("This batch contains employee records that have since moved to a newer Monnify retry. Its previous attempt cannot overwrite the current payment state. Reconcile the newest batch instead.", 409, { code: "MONNIFY_HISTORICAL_BATCH_REFRESH_BLOCKED", details: { batchReference: batch.batchReference, currentBatchReference: laterAttempt.providerTransferId } });
+    }
+  }
 
   // Batch-summary lookup is useful, but it is not the source of truth for each
   // beneficiary. Do not abort reconciliation when this read-only endpoint fails:
@@ -1120,6 +1209,10 @@ export async function refreshPayrollBatch(companyId, batchId) {
         const status = transactionStatusOf(response);
         return status ? { reference, disbursementId, response, status } : null;
       } catch (error) {
+        const providerCode = String(error?.details?.providerCode || error?.code || "").toUpperCase();
+        if (summaryStatus === "EXPIRED" && providerCode === "D02") {
+          return { reference, disbursementId, response: { reference, status: "EXPIRED", notFoundAfterExpiredBatch: true }, status: "EXPIRED" };
+        }
         individualStatusLookupFailureCount += 1;
         logMonnifyEvent("monnify_payroll_individual_reference_reconcile_failed", {
           batchId: batch.id,
@@ -1166,12 +1259,64 @@ export async function refreshPayrollBatch(companyId, batchId) {
     for (const update of updates) {
       const payout = await tx.payrollDisbursement.findFirst({
         where: { id: update.disbursementId, companyId, provider: "MONNIFY" },
-        select: { id: true, amount: true, status: true },
+        select: { id: true, amount: true, status: true, provider: true, providerStatus: true, providerTransferId: true, externalReference: true, providerResponse: true },
       });
-      await tx.payrollDisbursement.updateMany({
-        where: { id: update.disbursementId, companyId, provider: "MONNIFY" },
-        data: update.data,
-      });
+      const isCurrentBatchAttempt = payout?.providerTransferId === batch.batchReference
+        && payout?.externalReference === update.reference;
+      // If Monnify accepted a retry but EMS failed while persisting the new batch,
+      // rows may still point at the older, definitively failed attempt. Only recover
+      // these rows when reconciling the exact SUBMISSION_UNKNOWN batch and when the
+      // provider has now returned a status for its immutable new reference.
+      const isRecoveringAcceptedRetry = String(batch.providerStatus || "").toUpperCase() === "SUBMISSION_UNKNOWN"
+        && payout?.status === "FAILED"
+        && payout?.provider === "MONNIFY"
+        && finalFailedStatuses.has(String(payout?.providerStatus || "").toUpperCase())
+        && Boolean(payout?.providerTransferId)
+        && payout?.providerTransferId !== batch.batchReference
+        && Boolean(update.reference);
+      if (isCurrentBatchAttempt || isRecoveringAcceptedRetry) {
+        let persistedData = update.data;
+        if (isRecoveringAcceptedRetry) {
+          const oldResponse = payout.providerResponse && typeof payout.providerResponse === "object" ? payout.providerResponse : {};
+          const previousAttempts = Array.isArray(oldResponse.previousAttempts) ? oldResponse.previousAttempts : [];
+          const previousAttempt = {
+            provider: "MONNIFY",
+            providerTransferId: payout.providerTransferId,
+            externalReference: payout.externalReference || null,
+            providerStatus: payout.providerStatus || "FAILED",
+            status: payout.status,
+            recoveredAt: new Date().toISOString(),
+          };
+          const transactionResponse = update.data.providerResponse && typeof update.data.providerResponse === "object"
+            ? update.data.providerResponse
+            : {};
+          persistedData = {
+            ...update.data,
+            providerTransferId: batch.batchReference,
+            externalReference: update.reference,
+            providerResponse: {
+              ...transactionResponse,
+              batchReference: batch.batchReference,
+              recoveredAfterSubmissionPersistenceFailure: true,
+              previousAttempts: [...previousAttempts, previousAttempt].slice(-20),
+            },
+          };
+        }
+        await tx.payrollDisbursement.updateMany({
+          where: isCurrentBatchAttempt
+            ? { id: update.disbursementId, companyId, provider: "MONNIFY", providerTransferId: batch.batchReference, externalReference: update.reference }
+            : {
+                id: update.disbursementId,
+                companyId,
+                provider: "MONNIFY",
+                status: "FAILED",
+                providerTransferId: payout.providerTransferId,
+                externalReference: payout.externalReference,
+                providerStatus: { in: ["FAILED", "EXPIRED", "REVERSED"] },
+              },
+          data: persistedData,
+        });
+      }
       const legacyReservation = await tx.walletLedgerEntry.findUnique({
         where: { reference: `MONNIFY-PAYROLL-RESERVE-${batch.batchReference}` },
         select: { id: true },
@@ -1195,7 +1340,7 @@ export async function refreshPayrollBatch(companyId, batchId) {
       : [];
     const batchFullyReconciled = isMonnifyBatchFullyReconciled(batch, batchDisbursements);
     persistedBatchStatus = batchFullyReconciled
-      && (!summary || !["COMPLETED", "FAILED", "FAILED_ON_ACCOUNTS_VALIDATION"].includes(summaryStatus))
+      && (!summary || !["COMPLETED", "FAILED", "FAILED_ON_ACCOUNTS_VALIDATION", "EXPIRED"].includes(summaryStatus))
       ? "COMPLETED"
       : summaryStatus;
     reconciledTransactions = batchDisbursements.filter((row) => ["PAID", "FAILED"].includes(String(row.status || "").toUpperCase())).length;
@@ -1510,47 +1655,146 @@ export async function refreshSinglePayrollTransfer(companyId, disbursementId) {
 export async function authorizeBatch(companyId, batchId, otp) {
   const batch = await prisma.companyMonnifyBatch.findFirst({ where: { id: batchId, companyId } });
   if (!batch) throw new AppError("Monnify batch not found.", 404);
-  if (!["PENDING_AUTHORIZATION", "PENDING_BATCH_AUTHORIZATION"].includes(batch.providerStatus)) throw new AppError(`This batch is not awaiting OTP authorization (status: ${batch.providerStatus}).`, 409);
+  if (!["PENDING_AUTHORIZATION", "PENDING_BATCH_AUTHORIZATION"].includes(String(batch.providerStatus || "").toUpperCase())) {
+    throw new AppError(`This batch is not awaiting OTP authorization (status: ${batch.providerStatus}).`, 409);
+  }
   if (!/^\d{4,10}$/.test(String(otp || ""))) throw new AppError("Enter a valid OTP.", 400);
   const connection = await requiredConnection(companyId);
   assertBatchEnvironment(connection, batch);
-  const result = await monnifyEndpoints.authorizeBatch(connection, batch.batchReference, otp);
-  const status = result.batchStatus || "AWAITING_PROCESSING";
   const transactionMap = batch.providerResponse?._emsTransactionMap || {};
+  let result;
+  let recoveredAfterNetworkError = false;
+  try {
+    result = await monnifyEndpoints.authorizeBatch(connection, batch.batchReference, String(otp).trim());
+  } catch (authorizationError) {
+    // A timeout can occur after Monnify accepted the OTP. Check the original
+    // batch reference before reporting failure or offering another submission.
+    let summary;
+    try {
+      summary = await monnifyEndpoints.batchStatus(connection, batch.batchReference);
+    } catch (statusError) {
+      throw new AppError(
+        `The OTP authorization response was interrupted and EMS could not confirm the provider outcome. No new salary batch was created. Refresh & reconcile batch ${batch.batchReference} before resending an OTP or retrying any employee.`,
+        502,
+        { code: "MONNIFY_BATCH_AUTHORIZATION_OUTCOME_UNKNOWN", details: { batchId: batch.id, batchReference: batch.batchReference, authorizationCode: authorizationError?.details?.providerCode || authorizationError?.code || null, statusLookupCode: statusError?.details?.providerCode || statusError?.code || null } },
+      );
+    }
+    const observedStatus = String(summary?.batchStatus || summary?.status || "").toUpperCase();
+    if (["AWAITING_PROCESSING", "IN_PROGRESS", "COMPLETED"].includes(observedStatus)) {
+      result = summary;
+      recoveredAfterNetworkError = true;
+    } else {
+      if (observedStatus) {
+        await prisma.companyMonnifyBatch.update({
+          where: { id: batch.id },
+          data: {
+            providerStatus: observedStatus,
+            providerResponse: { ...(batch.providerResponse && typeof batch.providerResponse === "object" ? batch.providerResponse : {}), lastAuthorizationCheck: summary, lastAuthorizationCheckAt: new Date().toISOString(), _emsTransactionMap: transactionMap },
+            lastCheckedAt: new Date(),
+          },
+        });
+      }
+      if (observedStatus === "EXPIRED") {
+        throw new AppError("Monnify confirms that this batch's OTP authorization expired. Do not resend the expired code or submit another batch yet. Run Refresh & reconcile; EMS will offer a new batch only for employees confirmed as unpaid/failed.", 409, { code: "MONNIFY_BATCH_OTP_EXPIRED", details: { batchId: batch.id, batchReference: batch.batchReference } });
+      }
+      // If Monnify still reports pending authorization, this was not confirmed
+      // as accepted. Preserve the original batch and allow a resend/new code.
+      throw authorizationError;
+    }
+  }
+  const status = String(result.batchStatus || result.status || "AWAITING_PROCESSING").toUpperCase();
+  const priorResponse = batch.providerResponse && typeof batch.providerResponse === "object" ? batch.providerResponse : {};
   await prisma.$transaction(async (tx) => {
-    await tx.companyMonnifyBatch.update({ where: { id: batch.id }, data: { providerStatus: status, providerResponse: { response: result, _emsTransactionMap: transactionMap }, authorizedAt: new Date() } });
+    await tx.companyMonnifyBatch.update({
+      where: { id: batch.id },
+      data: {
+        providerStatus: status,
+        providerResponse: { ...priorResponse, authorization: result, authorizationRecoveredAfterNetworkError: recoveredAfterNetworkError, authorizedAt: new Date().toISOString(), _emsTransactionMap: transactionMap },
+        authorizedAt: new Date(),
+      },
+    });
     const disbursementIds = Object.values(transactionMap).filter((value) => typeof value === "string");
     if (disbursementIds.length) await tx.payrollDisbursement.updateMany({
-      where: { companyId, provider: "MONNIFY", providerTransferId: batch.batchReference, id: { in: disbursementIds } },
-      data: { providerStatus: status, status: "PROCESSING" },
+      where: { companyId, provider: "MONNIFY", providerTransferId: batch.batchReference, id: { in: disbursementIds }, status: "PROCESSING" },
+      data: { providerStatus: status },
     });
   });
-  return { batchReference: batch.batchReference, status, environment: batch.environment };
+  return { batchReference: batch.batchReference, status, environment: batch.environment, recoveredAfterNetworkError };
 }
 
 export async function resendBatchOtp(companyId, batchId) {
   const batch = await prisma.companyMonnifyBatch.findFirst({ where: { id: batchId, companyId } });
   if (!batch) throw new AppError("Monnify batch not found.", 404);
-  if (!["PENDING_AUTHORIZATION", "PENDING_BATCH_AUTHORIZATION", "OTP_EMAIL_DISPATCH_FAILED"].includes(String(batch.providerStatus || "").toUpperCase())) {
-    throw new AppError(`OTP resend is only available while Monnify is awaiting authorization or reports OTP_EMAIL_DISPATCH_FAILED (current status: ${batch.providerStatus}).`, 409, { code: "MONNIFY_OTP_RESEND_NOT_AVAILABLE" });
+  const currentStatus = String(batch.providerStatus || "").toUpperCase();
+  if (!["PENDING_AUTHORIZATION", "PENDING_BATCH_AUTHORIZATION", "OTP_EMAIL_DISPATCH_FAILED"].includes(currentStatus)) {
+    const expired = currentStatus === "EXPIRED";
+    throw new AppError(
+      expired
+        ? "This batch OTP has expired. Monnify requires a new transfer after expiry. Refresh & reconcile the original batch first; EMS will then prepare a new batch containing only confirmed unpaid employees."
+        : `OTP resend is only available while Monnify is awaiting authorization or reports OTP_EMAIL_DISPATCH_FAILED (current status: ${batch.providerStatus}).`,
+      409,
+      { code: expired ? "MONNIFY_BATCH_OTP_EXPIRED" : "MONNIFY_OTP_RESEND_NOT_AVAILABLE", details: { batchId: batch.id, batchReference: batch.batchReference, providerStatus: currentStatus } },
+    );
   }
   const connection = await requiredConnection(companyId);
   assertBatchEnvironment(connection, batch);
-  const result = await monnifyEndpoints.resendBatchOtp(connection, batch.batchReference);
-  const status = String(result.batchStatus || result.status || "PENDING_AUTHORIZATION");
   const transactionMap = batch.providerResponse?._emsTransactionMap || {};
+  let result;
+  let recoveredAfterNetworkError = false;
+  try {
+    result = await monnifyEndpoints.resendBatchOtp(connection, batch.batchReference);
+  } catch (resendError) {
+    // A timeout may occur after Monnify has sent the new OTP. Re-read the same
+    // batch so EMS can detect expiry or an authorization already completed.
+    let summary;
+    try {
+      summary = await monnifyEndpoints.batchStatus(connection, batch.batchReference);
+    } catch (statusError) {
+      throw new AppError(
+        `The OTP resend response was interrupted and Monnify's batch status could not be checked. Keep this original batch; do not submit another salary batch. Refresh & reconcile the same batch, then retry Resend OTP if it is still awaiting authorization.`,
+        502,
+        { code: "MONNIFY_BATCH_OTP_RESEND_OUTCOME_UNKNOWN", details: { batchId: batch.id, batchReference: batch.batchReference, resendCode: resendError?.details?.providerCode || resendError?.code || null, statusLookupCode: statusError?.details?.providerCode || statusError?.code || null } },
+      );
+    }
+    const observedStatus = String(summary?.batchStatus || summary?.status || "").toUpperCase();
+    if (observedStatus === "EXPIRED") {
+      await prisma.companyMonnifyBatch.update({ where: { id: batch.id }, data: { providerStatus: observedStatus, providerResponse: { ...(batch.providerResponse && typeof batch.providerResponse === "object" ? batch.providerResponse : {}), lastOtpResendCheck: summary, lastOtpResendCheckAt: new Date().toISOString(), _emsTransactionMap: transactionMap }, lastCheckedAt: new Date() } });
+      throw new AppError("Monnify confirms that this batch has expired. Run Refresh & reconcile before creating a new batch; EMS will include only employees confirmed unpaid/failed.", 409, { code: "MONNIFY_BATCH_OTP_EXPIRED", details: { batchId: batch.id, batchReference: batch.batchReference } });
+    }
+    if (["AWAITING_PROCESSING", "IN_PROGRESS", "COMPLETED"].includes(observedStatus)) {
+      result = summary;
+      recoveredAfterNetworkError = true;
+    } else if (["PENDING_AUTHORIZATION", "PENDING_BATCH_AUTHORIZATION", "OTP_EMAIL_DISPATCH_FAILED"].includes(observedStatus)) {
+      throw resendError;
+    } else {
+      throw new AppError("EMS could not determine whether Monnify resent the OTP. The original batch is preserved. Refresh its status before retrying this action.", 502, { code: "MONNIFY_BATCH_OTP_RESEND_OUTCOME_UNKNOWN", details: { batchId: batch.id, batchReference: batch.batchReference, providerStatus: observedStatus || null } });
+    }
+  }
+  // The batch resend endpoint commonly returns only a message, not a new
+  // batchStatus. A successful resend from OTP_EMAIL_DISPATCH_FAILED means the
+  // original batch is again awaiting the user to enter the new OTP.
+  const status = String(result.batchStatus || result.status || (currentStatus === "OTP_EMAIL_DISPATCH_FAILED" ? "PENDING_AUTHORIZATION" : currentStatus) || "PENDING_AUTHORIZATION").toUpperCase();
+  const priorResponse = batch.providerResponse && typeof batch.providerResponse === "object" ? batch.providerResponse : {};
+  const priorResends = Array.isArray(priorResponse.otpResends) ? priorResponse.otpResends : [];
   await prisma.$transaction(async (tx) => {
     await tx.companyMonnifyBatch.update({
       where: { id: batch.id },
-      data: { providerStatus: status, providerResponse: { response: result, _emsTransactionMap: transactionMap } },
+      data: {
+        providerStatus: status,
+        providerResponse: {
+          ...priorResponse,
+          otpResends: [...priorResends, { requestedAt: new Date().toISOString(), response: result, recoveredAfterNetworkError }].slice(-20),
+          _emsTransactionMap: transactionMap,
+        },
+      },
     });
     const disbursementIds = Object.values(transactionMap).filter((value) => typeof value === "string");
     if (disbursementIds.length) await tx.payrollDisbursement.updateMany({
-      where: { companyId, provider: "MONNIFY", providerTransferId: batch.batchReference, id: { in: disbursementIds } },
+      where: { companyId, provider: "MONNIFY", providerTransferId: batch.batchReference, id: { in: disbursementIds }, status: "PROCESSING" },
       data: { providerStatus: status },
     });
   });
-  return { batchReference: batch.batchReference, status, environment: batch.environment };
+  return { batchReference: batch.batchReference, status, environment: batch.environment, resentAt: new Date().toISOString(), recoveredAfterNetworkError };
 }
 
 export async function refreshBatch(companyId, batchId) {
@@ -1588,31 +1832,40 @@ export async function listBatches(companyId) {
       providerResponse: true,
     },
   });
-  const batchReferences = batches.map((batch) => batch.batchReference).filter(Boolean);
-  const mappedRows = batchReferences.length ? await prisma.payrollDisbursement.findMany({
-    where: { companyId, provider: "MONNIFY", providerTransferId: { in: batchReferences } },
-    select: { providerTransferId: true, status: true },
+  // Resolve rows from each batch's immutable reference map, not only the
+  // disbursement's current providerTransferId. A confirmed failed row may later
+  // be submitted in a new batch, which intentionally updates its current ref.
+  const disbursementIdsByBatch = new Map(batches.map((batch) => [
+    batch.id,
+    [...new Set(Object.values(normalizeMonnifyTransactionMap(batch.providerResponse)).filter((id) => typeof id === "string" && id.length > 0))],
+  ]));
+  const allDisbursementIds = [...new Set([...disbursementIdsByBatch.values()].flat())];
+  const mappedRows = allDisbursementIds.length ? await prisma.payrollDisbursement.findMany({
+    where: { companyId, id: { in: allDisbursementIds } },
+    select: { id: true, status: true, providerTransferId: true },
   }) : [];
-  const rowsByBatchReference = new Map();
-  for (const row of mappedRows) {
-    const rows = rowsByBatchReference.get(row.providerTransferId) || [];
-    rows.push(row);
-    rowsByBatchReference.set(row.providerTransferId, rows);
-  }
+  const rowsByDisbursementId = new Map(mappedRows.map((row) => [row.id, row]));
   return batches.map((batch) => {
     const savedError = batch.providerResponse?.error || batch.providerResponse?._emsPersistenceError || null;
     const nestedError = savedError?.error || savedError;
-    const rows = rowsByBatchReference.get(batch.batchReference) || [];
+    const rows = (disbursementIdsByBatch.get(batch.id) || []).map((id) => rowsByDisbursementId.get(id)).filter(Boolean);
+    const savedReconciliation = batch.providerResponse?.reconciliation;
+    const hasSavedReconciliation = savedReconciliation && typeof savedReconciliation.fullyReconciled === "boolean";
     const reconciliationPending = Number(batch.totalTransactions || 0) > 0
-      && (rows.length !== Number(batch.totalTransactions || 0)
-        || rows.some((row) => !["PAID", "FAILED"].includes(String(row.status || "").toUpperCase())));
+      && (hasSavedReconciliation
+        ? savedReconciliation.fullyReconciled !== true
+        : rows.length !== Number(batch.totalTransactions || 0)
+          || rows.some((row) => !["PAID", "FAILED"].includes(String(row.status || "").toUpperCase())));
+    const reconciledTransactions = hasSavedReconciliation
+      ? Number(savedReconciliation.reconciledTransactions || 0)
+      : rows.filter((row) => ["PAID", "FAILED"].includes(String(row.status || "").toUpperCase())).length;
     return {
       id: batch.id,
       payrollPeriodId: batch.payrollPeriodId,
       batchReference: batch.batchReference,
       providerStatus: batch.providerStatus,
       reconciliationPending,
-      reconciledTransactions: rows.filter((row) => ["PAID", "FAILED"].includes(String(row.status || "").toUpperCase())).length,
+      reconciledTransactions,
       singleFallbackAllowed: batch.providerResponse?.singleFallbackAllowed === true,
       environment: batch.environment,
       totalAmount: batch.totalAmount,
