@@ -81,9 +81,9 @@ export function mergeProviderBankLists(paystackBanks = [], flutterwaveBanks = []
     // Prefer Paystack's display label if both providers supply the institution.
     if (provider === "PAYSTACK") {
       existing.name = name;
-      existing.paystackBankCode = code;
+      existing.paystackBankCode ||= code;
     } else {
-      existing.flutterwaveBankCode = code;
+      existing.flutterwaveBankCode ||= code;
     }
     if (!existing.supportedBy.includes(provider)) existing.supportedBy.push(provider);
     merged.set(key, existing);

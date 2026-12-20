@@ -32,6 +32,20 @@ describe("provider-specific bank directories", () => {
     expect(result.providers.FLUTTERWAVE.banks).toEqual([{ name: "Access Bank Plc", code: "100044" }]);
     expect(result.banks[0]).toMatchObject({ paystackBankCode: "044", flutterwaveBankCode: "100044" });
     await expect(validateProviderBankCode("PAYSTACK", "044")).resolves.toMatchObject({ provider: "PAYSTACK", bankCode: "044" });
-    await expect(validateProviderBankCode("FLUTTERWAVE", "044")).rejects.toMatchObject({ code: "PROVIDER_BANK_CODE_NOT_IN_DIRECTORY" });
+    await expect(validateProviderBankCode("FLUTTERWAVE", "044")).resolves.toMatchObject({
+      provider: "FLUTTERWAVE",
+      bankCode: "044",
+      directoryVerified: false,
+      manuallyEntered: true,
+      bankName: null,
+    });
+
+    await expect(validateProviderBankCode("FLUTTERWAVE", "100044")).resolves.toMatchObject({
+      provider: "FLUTTERWAVE",
+      bankCode: "100044",
+      directoryVerified: true,
+      manuallyEntered: false,
+      bankName: "Access Bank Plc",
+    });
   });
 });

@@ -203,13 +203,34 @@ export async function getFundingStatus(companyId, options = {}) {
 
 export async function listBanks(companyId) {
   const connection = await requiredConnection(companyId);
-  const response = await companyPaystackEndpoints.banks(connection);
-  return (response.data || []).map((bank) => ({ name: bank.name, code: String(bank.code), slug: bank.slug, active: bank.active !== false }));
+  const rows = [];
+  let page = 1;
+  let pageCount = 1;
+  // Paystack is paginated (maximum 100 per page). Follow its metadata rather
+  // than returning only the first 100 banks; retain a safety ceiling.
+  while (page <= Math.min(pageCount, 100)) {
+    const response = await companyPaystackEndpoints.banks(connection, { page, perPage: 100 });
+    const pageRows = Array.isArray(response.data) ? response.data : [];
+    rows.push(...pageRows);
+    const reported = Number(response.meta?.pageCount ?? response.meta?.page_count ?? 0);
+    pageCount = Number.isFinite(reported) && reported > 0 ? reported : (pageRows.length >= 100 ? page + 1 : page);
+    if (!pageRows.length || page >= pageCount) break;
+    page += 1;
+  }
+  const byInstitution = new Map();
+  for (const bank of rows) {
+    const name = String(bank?.name ?? "").trim();
+    const code = String(bank?.code ?? "").trim();
+    if (!name || !code || bank.active === false) continue;
+    const key = name.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/\b(the|plc|limited|ltd|nigeria|microfinance|mfb|digital|services|service|bank)\b/g, " ").replace(/[^a-z0-9]/g, "");
+    if (!byInstitution.has(key)) byInstitution.set(key, { name, code, slug: bank.slug, active: true });
+  }
+  return [...byInstitution.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 const bankForEmployee = (employee) => {
   const accounts = [...(employee?.bankAccounts || [])].filter((account) => account.isActive).sort((a,b) => Number(Boolean(b.isPrimary))-Number(Boolean(a.isPrimary)) || new Date(b.updatedAt || 0)-new Date(a.updatedAt || 0));
-  const account = accounts.find((item) => /^\d{10}$/.test(String(item.accountNumber || "")) && /^\d{2,10}$/.test(String(item.paystackBankCode || "")) && asText(item.accountName).length >= 2);
+  const account = accounts.find((item) => /^\d{10}$/.test(String(item.accountNumber || "")) && /^[A-Za-z0-9_-]{1,32}$/.test(String(item.paystackBankCode || "")) && asText(item.accountName).length >= 2);
   if (!account) return { error: "No active employee bank account has a valid 10-digit account number, account name and Paystack bank code." };
   return { account, bankCode: String(account.paystackBankCode) };
 };
@@ -225,8 +246,6 @@ async function preparePreview(companyId, periodId) {
     include: { employee: { include: { bankAccounts: { where: { isActive: true }, orderBy: [{ isPrimary: "desc" }, { updatedAt: "desc" }] } } }, payrollItem: { select: { id: true, netSalary: true, status: true } } },
     orderBy: { createdAt: "asc" },
   });
-  const response = await companyPaystackEndpoints.banks(connection);
-  const supported = new Set((response.data || []).filter((bank) => bank.active !== false).map((bank) => String(bank.code)));
   const shouldResolve = shouldResolvePaystackAccounts(connection.environment);
   const employees = await mapWithConcurrency(rows, 4, async (row) => {
     const selected = bankForEmployee(row.employee);
@@ -234,7 +253,9 @@ async function preparePreview(companyId, periodId) {
     if (selected.error) errors.push(selected.error);
     if (!row.payrollItem || new Decimal(row.amount).minus(row.payrollItem.netSalary).abs().greaterThan("0.001")) errors.push("The disbursement amount does not match the finalized payroll net salary.");
     try { toKobo(row.amount); } catch (error) { errors.push(error.message); }
-    if (selected.account && !supported.has(selected.bankCode)) errors.push(`Bank code ${selected.bankCode} is not in this company's Paystack NGN bank directory. Update the employee's Paystack bank selection.`);
+    // A manually entered code may be absent from the current directory. The
+    // Paystack account-resolution/recipient endpoint is the final authority.
+    // Keep the directory for discovery only; never substitute another code.
     let resolved = null;
     let sandboxResolutionDeferred = false;
     if (selected.account && !errors.length && shouldResolve) {
@@ -762,11 +783,9 @@ export async function submitSinglePayrollTransfer(companyId, periodId, disbursem
   const selected = bankForEmployee(row.employee);
   if (selected.error) throw new AppError(selected.error, 422, { code: "PAYSTACK_SINGLE_BANK_ACCOUNT_REQUIRED" });
   const account = selected.account;
-  const bankDirectory = await companyPaystackEndpoints.banks(connection);
-  const supported = new Set((bankDirectory.data || []).filter((bank) => bank.active !== false).map((bank) => String(bank.code)));
-  if (!supported.has(selected.bankCode)) {
-    throw new AppError(`Paystack bank code ${selected.bankCode} is not in the current company Paystack bank directory. Update and save the employee's Paystack bank selection before sending.`, 422, { code: "PAYSTACK_SINGLE_BANK_CODE_UNSUPPORTED" });
-  }
+  // Do not reject a manually supplied code merely because it is absent from
+  // the directory snapshot. Provider resolution below (when available) and
+  // recipient creation remain authoritative and use this exact saved code.
 
   if (shouldResolvePaystackAccounts(connection.environment)) {
     const resolved = (await companyPaystackEndpoints.resolveAccount(connection, account.accountNumber, selected.bankCode)).data || {};

@@ -39,7 +39,7 @@ export const companyPaystackEndpoints = {
   balance: (connection) => companyPaystackRequest(connection, "GET", "/balance", { params: { currency: "NGN" } }),
   settlements: (connection, params = {}) => companyPaystackRequest(connection, "GET", "/settlement", { params: { perPage: 20, page: 1, ...params } }),
   settlementTransactions: (connection, settlementId, params = {}) => companyPaystackRequest(connection, "GET", `/settlement/${encodeURIComponent(settlementId)}/transactions`, { params: { perPage: 50, page: 1, ...params } }),
-  banks: (connection) => companyPaystackRequest(connection, "GET", "/bank", { params: { country: "nigeria", currency: "NGN", perPage: 100 } }),
+  banks: (connection, params = {}) => companyPaystackRequest(connection, "GET", "/bank", { params: { country: "nigeria", currency: "NGN", perPage: 100, page: 1, ...params } }),
   initializeTransaction: (connection, payload) => companyPaystackRequest(connection, "POST", "/transaction/initialize", { data: { ...payload, metadata: JSON.stringify(payload.metadata || {}) } }),
   verifyTransaction: (connection, reference) => companyPaystackRequest(connection, "GET", `/transaction/verify/${encodeURIComponent(reference)}`),
   resolveAccount: (connection, accountNumber, bankCode) => companyPaystackRequest(connection, "GET", "/bank/resolve", { params: { account_number: accountNumber, bank_code: bankCode } }),

@@ -13,8 +13,14 @@ describe("employee bank directory", () => {
     expect(canonicalBankKey("First City Monument Bank")).not.toBe(canonicalBankKey("First Bank of Nigeria"));
   });
 
-  it("requires at least one provider secret key for a live directory", async () => {
-    await expect(listBankDirectory()).rejects.toMatchObject({ code: "BANK_PROVIDERS_NOT_CONFIGURED", statusCode: 503 });
+  it("returns provider availability warnings when no provider secret keys are configured", async () => {
+    await expect(listBankDirectory()).resolves.toMatchObject({
+      providersAvailable: [],
+      providers: {
+        PAYSTACK: { configured: false, available: false },
+        FLUTTERWAVE: { configured: false, available: false },
+      },
+    });
   });
 
   it("rejects invalid account numbers before contacting a provider", async () => {

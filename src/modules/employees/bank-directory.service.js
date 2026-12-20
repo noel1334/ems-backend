@@ -23,41 +23,20 @@ const providerRequest = async (provider, method, path, data, params) => {
   }
 };
 
-const fetchPaystackBanks = async () => {
-  const payload = await providerRequest("PAYSTACK", "GET", "/bank", null, { country: "nigeria", currency: "NGN", perPage: 100 });
-  if (payload?.status !== true || !Array.isArray(payload?.data)) throw new AppError("Paystack returned an invalid bank directory.", 502, "BANK_DIRECTORY_INVALID_RESPONSE");
-  return payload.data.filter((bank) => bank?.name && bank?.code != null).map((bank) => ({ bankName: String(bank.name).trim(), paystackBankCode: String(bank.code), flutterwaveBankCode: null }));
-};
-
-const fetchFlutterwaveBanks = async () => {
-  const payload = await providerRequest("FLUTTERWAVE", "GET", "/banks/NG");
-  if (payload?.status !== "success" || !Array.isArray(payload?.data)) throw new AppError("Flutterwave returned an invalid bank directory.", 502, "BANK_DIRECTORY_INVALID_RESPONSE");
-  return payload.data.filter((bank) => (bank?.name || bank?.bank_name) && (bank?.code != null || bank?.id != null)).map((bank) => ({ bankName: String(bank.name || bank.bank_name).trim(), paystackBankCode: null, flutterwaveBankCode: String(bank.code ?? bank.id) }));
-};
-
 export const listBankDirectory = async () => {
-  const available = configured();
-  if (!available.PAYSTACK && !available.FLUTTERWAVE) throw new AppError("Configure PAYSTACK_SECRET_KEY and/or FLUTTERWAVE_SECRET_KEY on the backend to load the live bank directory.", 503, "BANK_PROVIDERS_NOT_CONFIGURED");
-  const results = await Promise.allSettled([available.PAYSTACK ? fetchPaystackBanks() : Promise.resolve([]), available.FLUTTERWAVE ? fetchFlutterwaveBanks() : Promise.resolve([])]);
-  const successful = results.filter((result) => result.status === "fulfilled");
-  if (!successful.length || successful.every((result) => !result.value.length)) {
-    const message = results.find((result) => result.status === "rejected")?.reason?.message;
-    throw new AppError(message || "No banks were returned by the configured providers.", 502, "BANK_DIRECTORY_UNAVAILABLE");
-  }
-  const merged = new Map();
-  for (const result of successful) for (const bank of result.value) {
-    const key = canonicalBankKey(bank.bankName) || bank.bankName.toLowerCase();
-    const existing = merged.get(key);
-    if (!existing) merged.set(key, { ...bank, providerCodesAvailable: [bank.paystackBankCode ? "PAYSTACK" : "FLUTTERWAVE"] });
-    else {
-      existing.paystackBankCode ||= bank.paystackBankCode;
-      existing.flutterwaveBankCode ||= bank.flutterwaveBankCode;
-      if (bank.paystackBankCode && !existing.providerCodesAvailable.includes("PAYSTACK")) existing.providerCodesAvailable.push("PAYSTACK");
-      if (bank.flutterwaveBankCode && !existing.providerCodesAvailable.includes("FLUTTERWAVE")) existing.providerCodesAvailable.push("FLUTTERWAVE");
-      if (bank.bankName.length > existing.bankName.length) existing.bankName = bank.bankName;
-    }
-  }
-  return { banks: [...merged.values()].sort((a, b) => a.bankName.localeCompare(b.bankName)), providersAvailable: Object.keys(available).filter((provider) => available[provider]), warnings: results.filter((result) => result.status === "rejected").map((result) => result.reason?.message || "A provider bank directory could not be loaded.") };
+  const { getBankDirectory } = await import("../payments/bank-directory.service.js");
+  const directory = await getBankDirectory();
+  return {
+    banks: directory.banks.map((bank) => ({
+      bankName: bank.name,
+      paystackBankCode: bank.paystackBankCode ?? null,
+      flutterwaveBankCode: bank.flutterwaveBankCode ?? null,
+      providerCodesAvailable: bank.supportedBy ?? [],
+    })),
+    providers: directory.providers,
+    providersAvailable: Object.entries(directory.providers || {}).filter(([, value]) => value.available).map(([key]) => key),
+    warnings: Object.values(directory.providers || {}).filter((value) => value.error).map((value) => value.error),
+  };
 };
 
 export const resolveBankAccount = async ({ provider, accountNumber, bankCode }) => {

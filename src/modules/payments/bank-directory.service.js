@@ -13,10 +13,16 @@ const parsePaystackRows = (body) => {
   if (body?.status !== true || !Array.isArray(body?.data)) {
     throw new Error("Unexpected Paystack bank-directory response.");
   }
-  return body.data
-    .filter((bank) => bank && bank.active !== false)
-    .map((bank) => ({ name: bank.name, code: bank.code }))
-    .filter((bank) => bank.name && bank.code !== undefined && bank.code !== null);
+  const byCode = new Map();
+  for (const bank of body.data) {
+    const name = String(bank?.name ?? "").trim();
+    const code = String(bank?.code ?? "").trim();
+    if (!name || !code || bank?.active === false) continue;
+    // Paystack can return repeated institution rows/aliases. A provider code is
+    // the stable identity; retain one row per code and prefer the active label.
+    if (!byCode.has(code)) byCode.set(code, { name, code });
+  }
+  return [...byCode.values()];
 };
 
 const fetchPaystackRows = async () => {
@@ -27,8 +33,11 @@ const fetchPaystackRows = async () => {
 
   const baseURL = (process.env.PAYSTACK_BASE_URL || "https://api.paystack.co").replace(/\/$/, "");
   const rows = [];
-  // Paystack's List Banks endpoint is paginated; cap requests to prevent an API loop.
-  for (let page = 1; page <= 10; page += 1) {
+  // Use Paystack's offset pagination metadata; do not silently truncate large
+  // directories at an arbitrary page count. A hard ceiling protects against a
+  // malformed provider response/infinite loop while supporting thousands of rows.
+  let pageCount = 1;
+  for (let page = 1; page <= Math.min(pageCount, 100); page += 1) {
     const response = await axios.get(`${baseURL}/bank`, {
       params: { country: "nigeria", perPage: 100, page },
       headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
@@ -36,10 +45,15 @@ const fetchPaystackRows = async () => {
     });
     const pageRows = parsePaystackRows(response.data);
     rows.push(...pageRows);
-    const pageCount = Number(response.data?.meta?.pageCount ?? response.data?.meta?.page_count ?? 0);
-    if ((pageCount > 0 && page >= pageCount) || pageRows.length < 100) break;
+    const reportedPageCount = Number(response.data?.meta?.pageCount ?? response.data?.meta?.page_count ?? 0);
+    if (Number.isFinite(reportedPageCount) && reportedPageCount > 0) pageCount = reportedPageCount;
+    else if (pageRows.length >= 100) pageCount = page + 1;
+    else pageCount = page;
+    if (page >= pageCount || pageRows.length === 0) break;
   }
-  return { configured: true, available: rows.length > 0, error: null, banks: rows };
+  const unique = new Map();
+  for (const bank of rows) if (!unique.has(String(bank.code))) unique.set(String(bank.code), bank);
+  return { configured: true, available: unique.size > 0, error: null, banks: [...unique.values()] };
 };
 
 const parseFlutterwaveRows = (body) => {
@@ -48,13 +62,19 @@ const parseFlutterwaveRows = (body) => {
   }
   const candidates = body?.data;
   const rows = Array.isArray(candidates) ? candidates : Array.isArray(candidates?.Banks) ? candidates.Banks : [];
-  return rows
-    .filter((bank) => {
-      const type = String(bank?.provider_type ?? bank?.type ?? "").toLowerCase();
-      return !type.includes("mobile") && !type.includes("wallet");
-    })
-    .map((bank) => ({ name: bank.name ?? bank.Name, code: bank.code ?? bank.Code }))
-    .filter((bank) => bank.name && bank.code !== undefined && bank.code !== null);
+  const byInstitution = new Map();
+  for (const bank of rows) {
+    const type = String(bank?.provider_type ?? bank?.type ?? "").toLowerCase();
+    if (type && !/(bank|financial)/.test(type)) continue;
+    if (/mobile|wallet|momo/.test(type)) continue;
+    const name = String(bank?.name ?? bank?.Name ?? "").trim();
+    // `id` is an internal Flutterwave record identifier, NOT a transfer bank code.
+    const code = String(bank?.code ?? bank?.Code ?? "").trim();
+    if (!name || !code) continue;
+    const key = name.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+    if (!byInstitution.has(key)) byInstitution.set(key, { name, code });
+  }
+  return [...byInstitution.values()];
 };
 
 const fetchFlutterwaveRows = async () => {
@@ -70,6 +90,23 @@ const fetchFlutterwaveRows = async () => {
   });
   const banks = parseFlutterwaveRows(response.data);
   return { configured: true, available: banks.length > 0, error: null, banks };
+};
+
+const providerNameKey = (value) => String(value ?? "").toLowerCase().normalize("NFKD")
+  .replace(/[\u0300-\u036f]/g, "").replace(/&/g, " and ")
+  .replace(/\b(the|plc|limited|ltd|nigeria|microfinance|mfb|digital|services|service|bank)\b/g, " ")
+  .replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
+
+const dedupeProviderBanks = (rows = []) => {
+  const byInstitution = new Map();
+  for (const row of rows) {
+    const name = String(row?.name ?? "").trim();
+    const code = String(row?.code ?? "").trim();
+    const key = providerNameKey(name);
+    if (!name || !code || !key) continue;
+    if (!byInstitution.has(key)) byInstitution.set(key, { name, code });
+  }
+  return [...byInstitution.values()].sort((a, b) => a.name.localeCompare(b.name));
 };
 
 const loadProvider = async (provider, fetcher) => {
@@ -112,13 +149,13 @@ export const getBankDirectory = async () => {
         configured: paystack.configured,
         available: paystack.available,
         error: paystack.error,
-        banks: paystack.banks.map((bank) => ({ name: String(bank.name).trim(), code: String(bank.code).trim() })),
+        banks: dedupeProviderBanks(paystack.banks),
       },
       FLUTTERWAVE: {
         configured: flutterwave.configured,
         available: flutterwave.available,
         error: flutterwave.error,
-        banks: flutterwave.banks.map((bank) => ({ name: String(bank.name).trim(), code: String(bank.code).trim() })),
+        banks: dedupeProviderBanks(flutterwave.banks),
       },
     },
     cacheTtlSeconds: { success: 3600, unavailable: 60 },
@@ -137,23 +174,21 @@ export const validateProviderBankCode = async (provider, bankCode) => {
   }
   const code = String(bankCode ?? "").trim();
   if (!code) return null;
-
+  // Provider bank codes are opaque identifiers. Preserve leading zeroes and
+  // permit manually supplied alphanumeric identifiers; never translate codes.
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(code)) {
+    throw new AppError("Enter a valid provider bank code (1–32 letters, numbers, hyphens or underscores).", 400, { code: "INVALID_PROVIDER_BANK_CODE", details: { provider: normalizedProvider } });
+  }
   const directory = await getBankDirectory();
   const providerDirectory = directory.providers?.[normalizedProvider];
-  if (!providerDirectory?.available || !Array.isArray(providerDirectory.banks)) {
-    throw new AppError(
-      `${normalizedProvider} bank directory is currently unavailable. Refresh the provider bank list and try again.`,
-      503,
-      { code: "PROVIDER_BANK_DIRECTORY_UNAVAILABLE", details: { provider: normalizedProvider } },
-    );
-  }
-  const bank = providerDirectory.banks.find((row) => String(row.code) === code);
-  if (!bank) {
-    throw new AppError(
-      `Bank code ${code} is not present in ${normalizedProvider}'s current bank directory. Select the bank from that provider's list.`,
-      422,
-      { code: "PROVIDER_BANK_CODE_NOT_IN_DIRECTORY", details: { provider: normalizedProvider } },
-    );
-  }
-  return { provider: normalizedProvider, bankName: String(bank.name), bankCode: code };
+  const bank = providerDirectory?.banks?.find((row) => String(row.code) === code);
+  // Missing/unavailable directory rows must not block manual codes. The actual
+  // provider's resolve/recipient/transfer endpoint remains the authority.
+  return {
+    provider: normalizedProvider,
+    bankName: bank ? String(bank.name) : null,
+    bankCode: code,
+    directoryVerified: Boolean(bank),
+    manuallyEntered: !bank,
+  };
 };

@@ -10,6 +10,7 @@ import designationRoutes from "../modules/designations/designation.routes.js";
 
 import employeeRoutes from "../modules/employees/employee.routes.js";
 import employeeProfileRoutes from "../modules/employees/employee-profile.routes.js";
+import bankDirectoryRoutes from "../modules/employees/bank-directory.routes.js";
 import employeeBankDirectoryRoutes from "../modules/employees/bank-directory.routes.js";
 
 import shiftRoutes from "../modules/shifts/shift.routes.js";
@@ -117,6 +118,7 @@ router.use("/employees/bank-directory", employeeBankDirectoryRoutes);
 // Specific profile and bank-directory paths must be registered before the
 // generic /employees/:id route so "bank-directory" is not mistaken for an ID.
 router.use("/employees", employeeProfileRoutes);
+router.use("/bank-directory", bankDirectoryRoutes);
 router.use("/employees", employeeRoutes);
 
 /*
