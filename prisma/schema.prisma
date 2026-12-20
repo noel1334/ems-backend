@@ -426,6 +426,7 @@ model Company {
   payrollCalculationVersions    PayrollCalculationVersion[]
   payrollAdjustments             PayrollAdjustment[]
   dailyBonuses                   DailyBonus[]
+  salaryDeductions               SalaryDeduction[]
   biometricRecords              BiometricRecord[]
   inventoryLocations            InventoryLocation[]
   inventorySuppliers            InventorySupplier[]
@@ -677,6 +678,7 @@ model Employee {
   inventoryTransactions         InventoryTransaction[]
   inventoryVerifications        InventoryVerification[]
   dailyBonuses                  DailyBonus[]
+  salaryDeductions              SalaryDeduction[]
   payrollAdjustments            PayrollAdjustment[]
 
   @@unique([companyId, employeeNumber])
@@ -1441,6 +1443,7 @@ model PayrollPeriod {
   disbursements PayrollDisbursement[]
   payoutBatches PayrollPayoutBatch[]
   dailyBonuses  DailyBonus[]
+  salaryDeductions SalaryDeduction[]
   calculationVersions PayrollCalculationVersion[]
   adjustments PayrollAdjustment[] @relation("PayrollAdjustmentOrigin")
   appliedAdjustments PayrollAdjustment[] @relation("PayrollAdjustmentAppliedPeriod")
@@ -1730,6 +1733,41 @@ model DailyBonus {
   @@index([employeeId, bonusDate])
   @@index([catalogId])
   @@map("daily_bonuses")
+}
+
+enum SalaryDeductionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  APPLIED
+}
+
+model SalaryDeduction {
+  id               String                @id @default(uuid())
+  companyId        String
+  employeeId       String
+  deductionDate    DateTime
+  amount           Decimal               @db.Decimal(18, 2)
+  reason           String
+  category         String                @default("OTHER")
+  reference        String?
+  status           SalaryDeductionStatus @default(PENDING)
+  rejectionReason String?
+  payrollPeriodId  String?
+  createdByUserId  String?
+  approvedByUserId String?
+  approvedAt       DateTime?
+  appliedAt        DateTime?
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
+  company          Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employee         Employee              @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  payrollPeriod    PayrollPeriod?        @relation(fields: [payrollPeriodId], references: [id], onDelete: SetNull)
+
+  @@index([companyId, deductionDate, status])
+  @@index([companyId, employeeId, status])
+  @@index([companyId, payrollPeriodId, status])
+  @@map("salary_deductions")
 }
 
 model PayrollItemLine {

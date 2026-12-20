@@ -987,6 +987,11 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
     if (bonusEmployeeWithoutPayrollEligibility) {
       throw new AppError(`Cannot calculate payroll: employee ${bonusEmployeeWithoutPayrollEligibility} has an approved daily bonus but is not in the active employee payroll population. Review the employee status before proceeding.`, 409);
     }
+    const deductionRows = await tx.salaryDeduction.findMany({ where: { companyId, deductionDate: { gte: period.startDate, lte: period.endDate }, status: { in: ["PENDING", "APPROVED", "APPLIED"] }, OR: [{ payrollPeriodId: null }, { payrollPeriodId: period.id }] }, select: { id: true, employeeId: true, amount: true, reason: true, category: true, status: true } });
+    if (deductionRows.some((row) => row.status === "PENDING")) throw new AppError("Review or reject all pending Salary Deduction entries for this payroll period before calculating salary. Pending deductions are never silently applied.", 409);
+    const approvedDeductionsByEmployee = new Map();
+    for (const deduction of deductionRows) { if (!approvedDeductionsByEmployee.has(deduction.employeeId)) approvedDeductionsByEmployee.set(deduction.employeeId, []); approvedDeductionsByEmployee.get(deduction.employeeId).push(deduction); }
+    const appliedSalaryDeductionIds = [];
     const appliedManualBonusIds = [];
     const calculationSnapshot = [];
 
@@ -999,8 +1004,8 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
       );
 
       if (!salary) {
-        if ((approvedManualBonusesByEmployee.get(employee.id) ?? []).length || (attendanceBonusUnitsByEmployee.get(employee.id)?.size ?? 0) > 0) {
-          throw new AppError(`Cannot calculate payroll: ${employee.id} has a daily bonus but no active salary assignment for this period. Assign a salary or correct the bonus before recalculating.`, 409);
+        if ((approvedManualBonusesByEmployee.get(employee.id) ?? []).length || (attendanceBonusUnitsByEmployee.get(employee.id)?.size ?? 0) > 0 || (approvedDeductionsByEmployee.get(employee.id) ?? []).length > 0) {
+          throw new AppError(`Cannot calculate payroll: ${employee.id} has an approved bonus or salary deduction but no active salary assignment for this period. Assign a salary or correct the record before recalculating.`, 409);
         }
         continue;
       }
@@ -1164,6 +1169,14 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
         deductionLines.push({ name: `Prior payroll recovery (${adjustment.originPeriodId.slice(0, 8)})`, code: "PRIOR_PAYROLL_ADJUSTMENT", type: "DEDUCTION", amount: amount.toFixed(2), taxable: false, pensionable: false });
       }
 
+      const employeeSalaryDeductions = approvedDeductionsByEmployee.get(employee.id) ?? [];
+      for (const deduction of employeeSalaryDeductions) {
+        const amount = money(deduction.amount).abs();
+        totalDeductions = totalDeductions.plus(amount);
+        deductionLines.push({ name: `Authorized salary deduction: ${deduction.reason}`, code: "EMPLOYEE_SALARY_DEDUCTION", type: "DEDUCTION", amount: amount.toFixed(2), taxable: false, pensionable: false });
+        appliedSalaryDeductionIds.push(deduction.id);
+      }
+
       const unpaidDeduction = deductionLines
         .filter((line) => line.code === "UNPAID_ATTENDANCE")
         .reduce((total, line) => total.plus(line.amount), new Decimal(0));
@@ -1232,6 +1245,10 @@ export const calculatePayroll = async (companyId, periodId, actorId) => {
         netSalary: netSalary.toFixed(2), lines: allLines.map((line) => ({ ...line, amount: String(line.amount) })),
         adjustmentDue: isAlreadyPaid ? netSalary.minus(money(previousDisbursement.amount)).toFixed(2) : "0.00",
       });
+    }
+
+    if (appliedSalaryDeductionIds.length) {
+      await tx.salaryDeduction.updateMany({ where: { companyId, id: { in: appliedSalaryDeductionIds }, status: "APPROVED", OR: [{ payrollPeriodId: null }, { payrollPeriodId: period.id }] }, data: { status: "APPLIED", payrollPeriodId: period.id, appliedAt: new Date() } });
     }
 
     if (appliedManualBonusIds.length) {

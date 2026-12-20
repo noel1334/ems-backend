@@ -6,6 +6,7 @@ import { bootstrapDemoData } from "./bootstrap/demo-bootstrap.js";
 import { bootstrapRoleDefinitions } from "./bootstrap/role-bootstrap.js";
 import { reconcilePayrollSalaryPermissions } from "./bootstrap/payroll-salary-permission-bootstrap.js";
 import { reconcileDailyBonusPermissions } from "./bootstrap/daily-bonus-permission-bootstrap.js";
+import { reconcileSalaryDeductionPermissions } from "./bootstrap/salary-deduction-permission-bootstrap.js";
 import { startPayrollPayoutReconciliationWorker } from "./modules/payroll/payroll.payout.service.js";
 import { startProviderFundingMonitor } from "./modules/wallet/funding/provider-funding-monitor.worker.js";
 
@@ -17,6 +18,7 @@ const startServer = async () => {
     // This also covers deployments that use `prisma db push` instead of SQL migrations.
     await reconcilePayrollSalaryPermissions();
     await reconcileDailyBonusPermissions();
+    await reconcileSalaryDeductionPermissions();
     await bootstrapDemoData();
 
     const stopPayoutReconciliation = startPayrollPayoutReconciliationWorker();

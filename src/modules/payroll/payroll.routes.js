@@ -26,11 +26,20 @@ import {
 
 import * as controller from "./payroll.controller.js";
 import * as dailyBonusController from "./daily-bonus.controller.js";
+import * as salaryDeductionController from "./salary-deduction.controller.js";
+import { salaryDeductionCreateSchema, salaryDeductionListSchema, salaryDeductionRejectSchema } from "./salary-deduction.validation.js";
 import { dailyBonusSettingsSchema, dailyBonusCreateSchema, dailyBonusListSchema, dailyBonusRejectSchema, dailyBonusCatalogSchema, dailyBonusCatalogUpdateSchema, dailyBonusBatchSchema, dailyBonusUpdateSchema } from "./daily-bonus.validation.js";
 
 const router = Router();
 
 router.use(authenticate);
+
+// Employee salary deductions: separate submission and approval permissions.
+router.get("/salary-deductions", requirePermission("payroll", "salary-deductions", "READ"), validate(salaryDeductionListSchema, "query"), asyncHandler(salaryDeductionController.list));
+router.post("/salary-deductions", requirePermission("payroll", "salary-deductions", "CREATE"), validate(salaryDeductionCreateSchema), asyncHandler(salaryDeductionController.create));
+router.patch("/salary-deductions/:id/approve", requirePermission("payroll", "salary-deductions", "APPROVE"), asyncHandler(salaryDeductionController.approve));
+router.patch("/salary-deductions/:id/reject", requirePermission("payroll", "salary-deductions", "APPROVE"), validate(salaryDeductionRejectSchema), asyncHandler(salaryDeductionController.reject));
+router.delete("/salary-deductions/:id", requirePermission("payroll", "salary-deductions", "UPDATE"), asyncHandler(salaryDeductionController.remove));
 
 // Optional company-level daily bonus policy and employee entries.
 router.get("/daily-bonuses/settings", requirePermission("payroll", "daily-bonuses", "READ"), asyncHandler(dailyBonusController.getSettings));
