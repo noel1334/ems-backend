@@ -37,11 +37,24 @@ export const approveSalaryDeduction = async (companyId, actorId, id) => prisma.$
  const row = await tx.salaryDeduction.findFirst({ where:{ id, companyId } });
  if (!row) throw new AppError("Salary deduction not found.",404);
  if (row.status !== "PENDING") throw new AppError("Only pending salary deductions can be approved.",409);
- if (row.createdByUserId === actorId) throw new AppError("For separation of duties, the person who records a deduction cannot approve it.",403);
+ const isCompanyAdmin = row.createdByUserId === actorId
+  ? Boolean(await tx.user.findFirst({
+      where: {
+       id: actorId,
+       companyId,
+       status: "ACTIVE",
+       roles: { some: { role: { isActive: true, scope: "COMPANY", companyId, name: "COMPANY_ADMIN" } } },
+      },
+      select: { id: true },
+     }))
+  : false;
+ if (row.createdByUserId === actorId && !isCompanyAdmin) {
+  throw new AppError("For separation of duties, only a Company Admin may approve a deduction they personally recorded.",403);
+ }
  const period = row.payrollPeriodId ? await tx.payrollPeriod.findFirst({ where:{ id:row.payrollPeriodId, companyId } }) : null;
  if (period?.status === "PAID") throw new AppError("This payroll is already paid. Record a future-period recovery instead.",409);
  const updated = await tx.salaryDeduction.update({ where:{ id }, data:{ status:"APPROVED", approvedByUserId:actorId, approvedAt:new Date() }, include:{ employee:{ select:employeeSelect } } });
- await writeAudit(tx,{ companyId, actorUserId:actorId, action:"APPROVE", module:"payroll", resource:"salary_deduction", resourceId:id, metadata:{ amount:money(row.amount), employeeId:row.employeeId, reason:row.reason } });
+ await writeAudit(tx,{ companyId, actorUserId:actorId, action:"APPROVE", module:"payroll", resource:"salary_deduction", resourceId:id, metadata:{ amount:money(row.amount), employeeId:row.employeeId, reason:row.reason, selfApprovalOverride: row.createdByUserId === actorId && isCompanyAdmin, approvalAuthority: isCompanyAdmin ? "COMPANY_ADMIN" : "SALARY_DEDUCTION_APPROVE_PERMISSION" } });
  if (period && ["CALCULATED","APPROVED","FINALIZED","PARTIALLY_PAID"].includes(period.status)) await tx.payrollPeriod.update({ where:{ id:period.id }, data:{ recalculationPending:true } });
  return mapRow(updated);
 });
