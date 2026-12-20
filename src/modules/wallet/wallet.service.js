@@ -9,18 +9,12 @@ import {
   WALLET_TRANSACTION_STATUS,
   WALLET_TRANSACTION_TYPE,
 } from "./wallet.constants.js";
-import { writeAudit } from "../../common/utils/audit.js";
 import { mapWallet, mapWalletTransaction, mapWalletTransactions } from "./wallet.mapper.js";
+import { normalizeWalletAccount, calculateWalletLedgerBalances } from "./wallet.utils.js";
 
 const money = (value) => new Decimal(value).toDecimalPlaces(2);
 const decimal = (value) => new Prisma.Decimal(value.toFixed(2));
-const normalizeAccount = (value) => {
-  const account = String(value || "GENERAL").trim().toUpperCase();
-  if (!["GENERAL", "PAYSTACK", "MONNIFY"].includes(account)) {
-    throw new AppError("Wallet account must be GENERAL, PAYSTACK or MONNIFY", 400, { code: "INVALID_WALLET_ACCOUNT" });
-  }
-  return account;
-};
+const normalizeAccount = normalizeWalletAccount;
 const accountBalance = (wallet, account) => wallet[account === "PAYSTACK" ? "paystackBalance" : account === "MONNIFY" ? "monnifyBalance" : "balance"] ?? 0;
 const updateAccount = async (wallet, account, value, companyId, db) => {
   await repository.updateWalletAccountBalance(wallet.id, account, decimal(value), db);
@@ -147,10 +141,11 @@ export const debitWalletInTransaction = (tx, companyId, payload) => executeDebit
 
 export const getWalletDetails = (companyId) => getWallet(companyId);
 
-export const getWalletTransactions = async (companyId, { page = 1, limit = 20, type, status, search, startDate, endDate }) => {
+export const getWalletTransactions = async (companyId, { page = 1, limit = 20, type, status, account, search, startDate, endDate }) => {
   const where = {};
   if (type) where.type = type;
   if (status) where.status = status;
+  if (account) where.account = normalizeAccount(account);
   if (search) where.OR = [
     { reference: { contains: search, mode: "insensitive" } },
     { description: { contains: search, mode: "insensitive" } },
@@ -158,7 +153,11 @@ export const getWalletTransactions = async (companyId, { page = 1, limit = 20, t
   if (startDate || endDate) {
     where.createdAt = {};
     if (startDate) where.createdAt.gte = new Date(startDate);
-    if (endDate) where.createdAt.lte = new Date(endDate);
+    if (endDate) {
+      const parsedEnd = new Date(endDate);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(String(endDate))) parsedEnd.setUTCHours(23, 59, 59, 999);
+      where.createdAt.lte = parsedEnd;
+    }
   }
   const skip = (page - 1) * limit;
   const [rows, total] = await Promise.all([
@@ -172,10 +171,12 @@ export const getWalletTransactions = async (companyId, { page = 1, limit = 20, t
 };
 
 export const getWalletSummaryDetails = async (companyId) => {
-  const [wallet, credits, debits, paystackFunding, flutterwaveFunding, monnifyFunding] = await Promise.all([
+  const [wallet, credits, debits, refunds, adjustments, paystackFunding, flutterwaveFunding, monnifyFunding] = await Promise.all([
     repository.findWallet(companyId),
     repository.aggregateCredits(companyId),
     repository.aggregateDebits(companyId),
+    repository.aggregateRefunds(companyId),
+    repository.aggregateAdjustments(companyId),
     prisma.payment.aggregate({ where: { companyId, provider: "PAYSTACK", purpose: "WALLET_FUNDING", status: "SUCCESSFUL", currency: "NGN" }, _sum: { amount: true } }),
     prisma.payment.aggregate({ where: { companyId, provider: "FLUTTERWAVE", purpose: "WALLET_FUNDING", status: "SUCCESSFUL", currency: "NGN" }, _sum: { amount: true } }),
     prisma.payment.aggregate({ where: { companyId, provider: "MONNIFY", purpose: "WALLET_FUNDING", status: "SUCCESSFUL", currency: "NGN" }, _sum: { amount: true } }),
@@ -188,6 +189,8 @@ export const getWalletSummaryDetails = async (companyId) => {
     totals: {
       credits: credits._sum.amount || new Prisma.Decimal(0),
       debits: debits._sum.amount || new Prisma.Decimal(0),
+      refunds: refunds._sum.amount || new Prisma.Decimal(0),
+      adjustments: adjustments._sum.amount || new Prisma.Decimal(0),
       paystackFunded: paystackAmount,
       flutterwaveFunded: flutterwaveAmount,
       providerFundedTotal: paystackAmount.plus(flutterwaveAmount).plus(monnifyAmount),
@@ -201,15 +204,14 @@ export const verifyWalletConsistency = async (companyId) => {
   if (!wallet) return { consistent: true, balance: "0.00", calculatedBalance: "0.00", accounts: { GENERAL: "0.00", PAYSTACK: "0.00", MONNIFY: "0.00" } };
   const rows = await prisma.walletLedgerEntry.findMany({
     where: { wallet: { companyId }, status: WALLET_TRANSACTION_STATUS.COMPLETED },
-    select: { account: true, type: true, amount: true },
+    select: { account: true, type: true, amount: true, metadata: true },
   });
   const calculated = { GENERAL: new Decimal(0), PAYSTACK: new Decimal(0), MONNIFY: new Decimal(0) };
   for (const row of rows) {
     const account = row.account || "GENERAL";
     if (!(account in calculated)) continue;
-    calculated[account] = row.type === WALLET_TRANSACTION_TYPE.CREDIT
-      ? calculated[account].plus(money(row.amount))
-      : calculated[account].minus(money(row.amount));
+    const balances = calculateWalletLedgerBalances([row]);
+    calculated[account] = calculated[account].plus(balances[account]);
   }
   const actual = {
     GENERAL: money(wallet.balance),

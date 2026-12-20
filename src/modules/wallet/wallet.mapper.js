@@ -18,6 +18,8 @@ export const mapWallet = (wallet) => wallet ? ({
   totals: wallet.totals ? {
     credits: decimalToString(wallet.totals.credits),
     debits: decimalToString(wallet.totals.debits),
+    refunds: decimalToString(wallet.totals.refunds),
+    adjustments: decimalToString(wallet.totals.adjustments),
     paystackFunded: decimalToString(wallet.totals.paystackFunded),
     flutterwaveFunded: decimalToString(wallet.totals.flutterwaveFunded),
     providerFundedTotal: decimalToString(wallet.totals.providerFundedTotal),

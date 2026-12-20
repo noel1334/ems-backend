@@ -136,6 +136,18 @@ enum WalletAccount {
   MONNIFY
 }
 
+enum WalletAdjustmentDirection {
+  CREDIT
+  DEBIT
+}
+
+enum WalletAdjustmentStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+
 enum PaymentPurpose {
   WALLET_FUNDING
   SUBSCRIPTION
@@ -1798,6 +1810,7 @@ model Wallet {
   updatedAt     DateTime            @updatedAt
   company       Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
   ledgerEntries WalletLedgerEntry[]
+  adjustmentRequests WalletAdjustmentRequest[]
 
   @@unique([companyId])
   @@map("wallets")
@@ -1823,6 +1836,33 @@ model WalletLedgerEntry {
   @@index([walletId, status])
   @@index([createdAt])
   @@map("wallet_ledger_entries")
+}
+
+
+model WalletAdjustmentRequest {
+  id                String                    @id @default(uuid())
+  walletId          String
+  account           WalletAccount             @default(GENERAL)
+  direction         WalletAdjustmentDirection
+  status            WalletAdjustmentStatus    @default(PENDING)
+  amount            Decimal                   @db.Decimal(18, 2)
+  reason            String
+  reference         String                    @unique
+  idempotencyKey    String?
+  requestedByUserId String
+  reviewedByUserId  String?
+  reviewNote        String?
+  reviewedAt        DateTime?
+  ledgerEntryId     String?                   @unique
+  createdAt         DateTime                  @default(now())
+  updatedAt         DateTime                  @updatedAt
+  wallet            Wallet                    @relation(fields: [walletId], references: [id], onDelete: Cascade)
+
+  @@unique([walletId, idempotencyKey])
+  @@index([walletId, status, createdAt])
+  @@index([requestedByUserId])
+  @@index([reviewedByUserId])
+  @@map("wallet_adjustment_requests")
 }
 
 model InventoryLocation {

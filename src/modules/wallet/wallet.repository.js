@@ -77,3 +77,15 @@ export const aggregateDebits = async (companyId, db = prisma) =>
     _sum: { amount: true },
     _count: { _all: true },
   });
+
+export const aggregateRefunds = async (companyId, db = prisma) =>
+  db.walletLedgerEntry.aggregate({
+    where: { wallet: { companyId }, type: "REFUND", status: "COMPLETED" },
+    _sum: { amount: true }, _count: { _all: true },
+  });
+
+export const aggregateAdjustments = async (companyId, db = prisma) =>
+  db.walletLedgerEntry.aggregate({
+    where: { wallet: { companyId }, type: "ADJUSTMENT", status: "COMPLETED" },
+    _sum: { amount: true }, _count: { _all: true },
+  });

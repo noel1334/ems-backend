@@ -8,6 +8,9 @@ const positiveAmount = z
   })
   .refine((value) => value > 0, {
     message: "Amount must be greater than zero.",
+  })
+  .refine((value) => value <= 9999999999999999.99, {
+    message: "Amount exceeds the supported wallet limit.",
   });
 
 export const creditWalletSchema = z.object({
@@ -31,7 +34,9 @@ export const walletTransactionQuerySchema = z.object({
 
   limit: z.coerce.number().int().positive().max(100).default(20),
 
-  type: z.enum(["CREDIT", "DEBIT"]).optional(),
+  type: z.enum(["CREDIT", "DEBIT", "REFUND", "ADJUSTMENT"]).optional(),
+
+  account: z.enum(["GENERAL", "PAYSTACK", "MONNIFY"]).optional(),
 
   status: z.enum(["PENDING", "COMPLETED", "FAILED", "REVERSED"]).optional(),
 
@@ -39,7 +44,29 @@ export const walletTransactionQuerySchema = z.object({
 
   startDate: z.string().datetime().optional(),
 
-  endDate: z.string().datetime().optional(),
+  endDate: z.string().refine((value) => !Number.isNaN(Date.parse(value)), "End date must be a valid date.").optional(),
+}).refine((value) => !value.startDate || !value.endDate || new Date(value.startDate) <= new Date(value.endDate), {
+  message: "End date must be on or after start date.",
+  path: ["endDate"],
+});
+
+export const walletAdjustmentSchema = z.object({
+  amount: positiveAmount,
+  account: z.literal("GENERAL").default("GENERAL"),
+  direction: z.enum(["CREDIT", "DEBIT"]),
+  reason: z.string().trim().min(8, "Provide a clear reason with at least 8 characters.").max(500),
+  idempotencyKey: z.string().trim().min(8).max(128).optional(),
+});
+
+export const walletAdjustmentListQuerySchema = z.object({
+  page: z.coerce.number().int().positive().default(1),
+  limit: z.coerce.number().int().positive().max(100).default(20),
+  status: z.enum(["PENDING", "APPROVED", "REJECTED"]).optional(),
+});
+
+export const walletAdjustmentReviewSchema = z.object({
+  reviewNote: z.string().trim().min(4).max(500).optional(),
+  reason: z.string().trim().min(4).max(500).optional(),
 });
 
 export const validateWalletBody = (schema) => {
