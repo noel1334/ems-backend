@@ -20,6 +20,7 @@ import {
   getFlutterwavePayoutSubaccountBalance,
 } from "./flutterwave/flutterwave.transfer.client.js";
 import { validateProviderBankCode } from "./bank-directory.service.js";
+import { processWalletWithdrawalWebhook } from "../wallet/payouts/payout.service.js";
 
 const money = (value) => new Decimal(value).toDecimalPlaces(2);
 const generateReference = () => `PAY-${Date.now()}-${crypto.randomBytes(8).toString("hex").toUpperCase()}`;
@@ -750,6 +751,42 @@ export const processMonnifyWebhook = async (rawBody, signature, payload) => {
     };
   }
 
+  if (["SUCCESSFUL_DISBURSEMENT", "FAILED_DISBURSEMENT", "REVERSED_DISBURSEMENT"].includes(eventType)) {
+    const reference = String(eventData.reference || "").trim();
+    if (!reference) return { matched: false, received: true, processed: false, reason: "DISBURSEMENT_REFERENCE_MISSING" };
+    const withdrawal = await prisma.walletWithdrawal.findFirst({ where: { provider: "MONNIFY", reference } });
+    if (!withdrawal) return { matched: false, received: true, processed: false };
+    const connection = await prisma.companyMonnifyConnection.findUnique({ where: { companyId: withdrawal.companyId } });
+    authenticateEvent(connection);
+    // Do not trust a notification body alone for final status. Query the exact
+    // transfer reference after validating the tenant's Monnify webhook signature.
+    const verified = await monnifyEndpoints.singleStatus(connection, reference);
+    const verifiedData = verified?.responseBody || verified || {};
+    const providerStatus = String(verifiedData.status || verifiedData.transactionStatus || eventData.status || "").toUpperCase();
+    const status = eventType === "REVERSED_DISBURSEMENT" || providerStatus === "REVERSED" ? "REVERSED"
+      : eventType === "FAILED_DISBURSEMENT" || providerStatus === "FAILED" ? "FAILED"
+        : ["SUCCESS", "SUCCESSFUL"].includes(providerStatus) ? "SUCCESSFUL" : "PROCESSING";
+    if (withdrawal.status === "REVERSED" || (withdrawal.status === "SUCCESSFUL" && status !== "REVERSED") || (withdrawal.status === "FAILED" && status !== "REVERSED")) {
+      return { matched: true, received: true, processed: false, duplicate: true, status: withdrawal.status };
+    }
+    const updated = await prisma.walletWithdrawal.update({ where: { id: withdrawal.id }, data: {
+      status, providerStatus,
+      providerTransferId: String(verifiedData.transactionReference || eventData.transactionReference || withdrawal.providerTransferId || "") || null,
+      providerResponse: {
+        status: providerStatus,
+        reference,
+        transactionReference: verifiedData.transactionReference || eventData.transactionReference || null,
+        fee: verifiedData.fee ?? eventData.fee ?? null,
+        message: verifiedData.transactionDescription || eventData.transactionDescription || null,
+      },
+      ...(Number.isFinite(Number(verifiedData.fee ?? eventData.fee)) ? { estimatedFee: Number(verifiedData.fee ?? eventData.fee).toFixed(2) } : {}),
+      ...(status === "SUCCESSFUL" || status === "FAILED" || status === "REVERSED" ? { completedAt: new Date() } : {}),
+      ...(status === "FAILED" || status === "REVERSED" ? { failureReason: String(verifiedData.transactionDescription || eventData.transactionDescription || `Monnify reported ${status.toLowerCase()}.`).slice(0, 500) } : {}),
+    } });
+    await prisma.auditLog.create({ data: { companyId: withdrawal.companyId, userId: null, action: status === "SUCCESSFUL" ? "APPROVE" : status === "FAILED" || status === "REVERSED" ? "REJECT" : "UPDATE", module: "wallet", resource: "withdrawal", resourceId: withdrawal.id, description: "Reconciled Monnify wallet withdrawal from a signed disbursement webhook and status verification.", metadata: { provider: "MONNIFY", reference, previousStatus: withdrawal.status, status, providerStatus } } });
+    return { matched: true, received: true, processed: true, reference, status };
+  }
+
   if (eventType !== "SUCCESSFUL_TRANSACTION") return { matched: false, received: true, processed: false };
   const reference = String(eventData.paymentReference || "").trim();
   if (!reference) return { matched: false, received: true, processed: false };
@@ -779,6 +816,8 @@ export const processMonnifyWebhook = async (rawBody, signature, payload) => {
 export const processFlutterwaveWebhook = async (signature, payload) => {
   if (!flutterwave.verifyWebhookSignature(signature)) throw new AppError("Invalid Flutterwave webhook signature", 401, { code: "INVALID_WEBHOOK_SIGNATURE" });
   if (String(payload?.event || "").toLowerCase().startsWith("transfer.")) {
+    const walletWithdrawal = await processWalletWithdrawalWebhook("FLUTTERWAVE", payload);
+    if (walletWithdrawal?.matched) return walletWithdrawal;
     return processPayrollPayoutWebhook("FLUTTERWAVE", payload);
   }
   if (payload?.event !== "charge.completed") return { received: true, processed: false };

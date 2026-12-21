@@ -1094,8 +1094,10 @@ export async function processCompanyPaystackWebhook(rawBody, signature, payload)
   const reference = payload?.data?.reference;
   if (!reference) return { matched: false };
   const row = await prisma.payrollDisbursement.findFirst({ where: { provider: "PAYSTACK_COMPANY", externalReference: reference } });
-  if (!row) return { matched: false };
-  const connection = await prisma.companyPaystackConnection.findUnique({ where: { companyId: row.companyId } });
+  const withdrawal = row ? null : await prisma.walletWithdrawal.findFirst({ where: { provider: "PAYSTACK", reference } });
+  if (!row && !withdrawal) return { matched: false };
+  const ownerCompanyId = row?.companyId || withdrawal.companyId;
+  const connection = await prisma.companyPaystackConnection.findUnique({ where: { companyId: ownerCompanyId } });
   if (!connection?.isActive) throw new AppError("Company Paystack connection is missing; cannot authenticate its transfer webhook.", 401, { code: "PAYSTACK_COMPANY_WEBHOOK_CONNECTION_MISSING" });
   const key = decryptCompanyPaystackSecret(connection.secretKeyCiphertext);
   const expected = crypto.createHmac("sha512", key).update(rawBody).digest("hex");
@@ -1104,6 +1106,21 @@ export async function processCompanyPaystackWebhook(rawBody, signature, payload)
   const verified = await companyPaystackEndpoints.verifyTransfer(connection, reference);
   const data = verified.data || {};
   if (String(data.reference || "") !== String(reference) || String(data.currency || "NGN").toUpperCase() !== "NGN") throw new AppError("Paystack transfer verification did not match the webhook reference and currency.", 409, { code: "PAYSTACK_COMPANY_WEBHOOK_VERIFICATION_MISMATCH" });
+  if (withdrawal) {
+    const rawStatus = paystackStatus(data).toUpperCase();
+    const status = rawStatus === "SUCCESS" || rawStatus === "SUCCESSFUL" ? "SUCCESSFUL" : rawStatus === "REVERSED" ? "REVERSED" : rawStatus === "FAILED" ? "FAILED" : rawStatus === "OTP" ? "AWAITING_AUTHORIZATION" : "PROCESSING";
+    if (!(withdrawal.status === "REVERSED" || (withdrawal.status === "SUCCESSFUL" && status !== "REVERSED") || (withdrawal.status === "FAILED" && status !== "REVERSED"))) {
+      const updated = await prisma.walletWithdrawal.update({ where: { id: withdrawal.id }, data: {
+        status, providerStatus: rawStatus, providerTransferId: data.transfer_code || withdrawal.providerTransferId,
+        providerResponse: { status: rawStatus, reference, transferCode: data.transfer_code || withdrawal.providerResponse?.transferCode || null, fee: data.fee ?? data.fee_charged ?? null, message: data.message || null },
+        ...(Number.isFinite(Number(data.fee ?? data.fee_charged)) ? { estimatedFee: Number(data.fee ?? data.fee_charged).toFixed(2) } : {}),
+        ...(status === "SUCCESSFUL" || status === "FAILED" || status === "REVERSED" ? { completedAt: new Date() } : {}),
+        ...(status === "FAILED" || status === "REVERSED" ? { failureReason: String(data.message || `Paystack reported ${status.toLowerCase()}.`).slice(0, 500) } : {}),
+      } });
+      await prisma.auditLog.create({ data: { companyId: withdrawal.companyId, userId: null, action: status === "SUCCESSFUL" ? "APPROVE" : status === "FAILED" || status === "REVERSED" ? "REJECT" : "UPDATE", module: "wallet", resource: "withdrawal", resourceId: withdrawal.id, description: "Reconciled Paystack wallet withdrawal from a signed company webhook and transfer verification.", metadata: { provider: "PAYSTACK", reference, previousStatus: withdrawal.status, status, providerStatus: updated.providerStatus } } });
+    }
+    return { matched: true, received: true, processed: true, reference, status };
+  }
   await recordVerifiedTransfer(row.companyId, reference, data);
   return { matched: true, received: true, processed: true, reference, status: paystackStatus(data).toUpperCase() };
 }

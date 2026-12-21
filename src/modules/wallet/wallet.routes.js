@@ -4,10 +4,12 @@ import { validateWalletBody, validateWalletQuery, walletTransactionQuerySchema, 
 import authenticate from "../../middleware/auth.middleware.js";
 import requirePermission from "../../middleware/permission.middleware.js";
 import fundingRoutes from "./funding/funding.routes.js";
+import payoutRoutes from "./payouts/payout.routes.js";
 
 const router = Router();
 router.use(authenticate);
 router.use("/funding", fundingRoutes);
+router.use("/payouts", payoutRoutes);
 router.get("/", requirePermission("wallet", "wallet", "READ"), getWallet);
 router.get("/transactions", requirePermission("wallet", "wallet", "READ"), validateWalletQuery(walletTransactionQuerySchema), getTransactions);
 // Legacy direct mutation routes return a clear conflict instead of bypassing maker-checker approval.

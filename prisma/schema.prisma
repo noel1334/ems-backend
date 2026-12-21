@@ -147,6 +147,18 @@ enum WalletAdjustmentStatus {
   REJECTED
 }
 
+enum WalletWithdrawalStatus {
+  PENDING_APPROVAL
+  APPROVED
+  AWAITING_AUTHORIZATION
+  PROCESSING
+  SUCCESSFUL
+  FAILED
+  REVERSED
+  REJECTED
+  REQUIRES_REVIEW
+}
+
 
 enum PaymentPurpose {
   WALLET_FUNDING
@@ -396,6 +408,8 @@ model Company {
   flutterwavePayoutBankName          String?
   flutterwavePayoutBankCode          String?
   monnifyConnection       CompanyMonnifyConnection?
+  payoutBankAccount       CompanyPayoutBankAccount?
+  walletWithdrawals      WalletWithdrawal[]
   monnifyBatches          CompanyMonnifyBatch[]
   walletBalance           Decimal                   @default(0) @db.Decimal(18, 2)
   createdAt               DateTime                  @default(now())
@@ -1796,6 +1810,61 @@ model PayrollItemLine {
 
   @@index([payrollItemId])
   @@map("payroll_item_lines")
+}
+
+
+model CompanyPayoutBankAccount {
+  id                    String   @id @default(uuid())
+  companyId             String   @unique
+  accountNumberCiphertext String
+  accountNumberLast4    String
+  accountName           String
+  bankName              String
+  providerBankCodes     Json     @default("{}")
+  createdByUserId       String?
+  updatedByUserId       String?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  company               Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@map("company_payout_bank_accounts")
+}
+
+model WalletWithdrawal {
+  id                         String                 @id @default(uuid())
+  companyId                  String
+  provider                   PaymentProvider
+  status                     WalletWithdrawalStatus @default(PENDING_APPROVAL)
+  amount                     Decimal                @db.Decimal(18, 2)
+  estimatedFee               Decimal?               @db.Decimal(18, 2)
+  currency                   String                 @default("NGN")
+  reference                  String                 @unique
+  idempotencyKey             String
+  destinationAccountCiphertext String
+  destinationAccountLast4    String
+  destinationAccountName     String
+  destinationBankName        String
+  destinationBankCode        String
+  narration                  String
+  reason                     String
+  requestedByUserId          String
+  reviewedByUserId           String?
+  reviewNote                 String?
+  providerTransferId         String?
+  providerStatus             String?
+  providerResponse           Json?
+  failureReason              String?
+  createdAt                  DateTime               @default(now())
+  updatedAt                  DateTime               @updatedAt
+  submittedAt                DateTime?
+  completedAt                DateTime?
+  company                    Company                @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, idempotencyKey])
+  @@index([companyId, status, createdAt])
+  @@index([companyId, provider, createdAt])
+  @@index([providerTransferId])
+  @@map("wallet_withdrawals")
 }
 
 model Wallet {

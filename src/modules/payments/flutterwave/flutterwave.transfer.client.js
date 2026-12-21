@@ -112,3 +112,17 @@ export async function verifyFlutterwaveTransfer(transferId) {
   const response = await client.get(`/transfers/${encodeURIComponent(String(transferId))}`);
   return response.data;
 }
+
+export async function resolveFlutterwavePayoutBankAccount({ accountNumber, bankCode }) {
+  const response = await client.post("/accounts/resolve", {
+    account_number: String(accountNumber),
+    account_bank: String(bankCode),
+  });
+  const body = response.data;
+  if (body?.status !== "success" || !body?.data?.account_name || String(body.data.account_number) !== String(accountNumber)) {
+    const error = new Error(body?.message || "Flutterwave could not verify this destination bank account.");
+    error.providerResponse = body;
+    throw error;
+  }
+  return body.data;
+}
