@@ -174,6 +174,9 @@ const safeWithdrawal = (row) => ({
   reviewNote: row.reviewNote, providerStatus: row.providerStatus, providerTransferId: row.providerTransferId,
   failureReason: row.failureReason, createdAt: row.createdAt, updatedAt: row.updatedAt,
   submittedAt: row.submittedAt, completedAt: row.completedAt,
+  reconciliationAttempts: Number(row.reconciliationAttempts || 0),
+  lastReconciledAt: row.lastReconciledAt || null,
+  nextReconciliationAt: row.nextReconciliationAt || null,
 });
 
 async function getProviderSourceBalance(companyId, provider) {

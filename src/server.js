@@ -9,6 +9,7 @@ import { reconcileDailyBonusPermissions } from "./bootstrap/daily-bonus-permissi
 import { reconcileSalaryDeductionPermissions } from "./bootstrap/salary-deduction-permission-bootstrap.js";
 import { startPayrollPayoutReconciliationWorker } from "./modules/payroll/payroll.payout.service.js";
 import { startProviderFundingMonitor } from "./modules/wallet/funding/provider-funding-monitor.worker.js";
+import { startWalletWithdrawalReconciliationWorker } from "./modules/wallet/payouts/payout-reconciliation.worker.js";
 
 const startServer = async () => {
   try {
@@ -23,11 +24,13 @@ const startServer = async () => {
 
     const stopPayoutReconciliation = startPayrollPayoutReconciliationWorker();
     const stopProviderFundingMonitor = startProviderFundingMonitor();
+    const stopWalletWithdrawalReconciliation = startWalletWithdrawalReconciliationWorker();
     const server = app.listen(env.PORT, () => {
       logger.info(`EMS API running on port ${env.PORT}`);
       logger.info(`Environment: ${env.NODE_ENV}`);
       logger.info("Payroll payout status reconciliation worker registered");
       logger.info("Company provider funding monitor registered");
+      logger.info("Wallet withdrawal status reconciliation worker registered");
     });
 
     const shutdown = async (signal) => {
@@ -35,6 +38,7 @@ const startServer = async () => {
 
       stopPayoutReconciliation();
       stopProviderFundingMonitor();
+      stopWalletWithdrawalReconciliation();
       server.close(async () => {
         await disconnectDatabase();
 
