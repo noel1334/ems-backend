@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import Decimal from "decimal.js";
 import prisma from "../../config/database.js";
 import AppError from "../../common/errors/AppError.js";
@@ -33,6 +34,33 @@ export const createSalaryDeduction = async (companyId, actorId, input) => prisma
  return mapRow(row);
 });
 
+
+export const createSalaryDeductionBatch = async (companyId, actorId, input) => {
+ const ids = [...new Set(input.entries.map((entry) => entry.employeeId))];
+ if (ids.length !== input.entries.length) throw new AppError("An employee can only appear once in a deduction batch.", 400);
+ const employees = await prisma.employee.findMany({ where: { companyId, id: { in: ids }, employmentStatus: "ACTIVE" }, select: { id: true } });
+ if (employees.length !== ids.length) throw new AppError("One or more selected employees are not active members of this company.", 400);
+ const deductionDate = start(input.deductionDate);
+ const period = await prisma.payrollPeriod.findFirst({ where: { companyId, deletedAt: null, startDate: { lte: end(input.deductionDate) }, endDate: { gte: deductionDate } }, orderBy: { startDate: "desc" } });
+ if (period?.status === "PROCESSING") throw new AppError("This payroll period is processing. Try again after it completes.", 409);
+ if (period?.status === "PAID") throw new AppError("This payroll period is already paid. Record an authorised recovery against a future payroll period instead.", 409);
+ const created = await prisma.$transaction(async (tx) => {
+  const rows = [];
+  for (const entry of input.entries) {
+   const amount = new Decimal(entry.amount ?? input.amount);
+   if (!amount.isFinite() || amount.lte(0)) throw new AppError("Every employee must have a valid deduction amount greater than zero.", 400);
+   const row = await tx.salaryDeduction.create({
+    data: { companyId, employeeId: entry.employeeId, deductionDate, amount: amount.toFixed(2), reason: input.reason, category: input.category || "OTHER", reference: input.reference || null, status: "PENDING", createdByUserId: actorId, payrollPeriodId: period?.id ?? null },
+    include: { employee: { select: employeeSelect } },
+   });
+   rows.push(row);
+   await writeAudit(tx, { companyId, actorUserId: actorId, action: "CREATE", module: "payroll", resource: "salary_deduction", resourceId: row.id, metadata: { event: "BATCH_ASSIGNMENT", employeeId: row.employeeId, amount: amount.toFixed(2), reason: row.reason, category: row.category, deductionDate, payrollPeriodId: row.payrollPeriodId } });
+  }
+  return rows;
+ }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+ return { created: created.length, totalAmount: money(created.reduce((sum, row) => sum.plus(row.amount), new Decimal(0))), items: created.map(mapRow) };
+};
+
 export const approveSalaryDeduction = async (companyId, actorId, id) => prisma.$transaction(async tx => {
  const row = await tx.salaryDeduction.findFirst({ where:{ id, companyId } });
  if (!row) throw new AppError("Salary deduction not found.",404);
@@ -66,6 +94,10 @@ export const rejectSalaryDeduction = async (companyId, actorId, id, reason) => p
 });
 
 export const deleteSalaryDeduction = async (companyId, actorId, id) => prisma.$transaction(async tx => {
- const row=await tx.salaryDeduction.findFirst({where:{id,companyId}}); if(!row) throw new AppError("Salary deduction not found.",404); if(row.status!=="PENDING" || row.appliedAt) throw new AppError("Only pending, unapplied deductions can be deleted. Approved or applied records must remain in the audit history.",409);
- await tx.salaryDeduction.delete({where:{id}}); await writeAudit(tx,{companyId,actorUserId:actorId,action:"DELETE",module:"payroll",resource:"salary_deduction",resourceId:id,metadata:{employeeId:row.employeeId,amount:money(row.amount),reason:row.reason}}); return {id};
+ const row=await tx.salaryDeduction.findFirst({where:{id,companyId}}); if(!row) throw new AppError("Salary deduction not found.",404); if(!["PENDING","REJECTED","APPROVED"].includes(row.status) || row.appliedAt) throw new AppError("Only deductions that have not been applied to payroll can be deleted.",409);
+ const period = row.payrollPeriodId ? await tx.payrollPeriod.findFirst({ where: { id: row.payrollPeriodId, companyId } }) : null;
+ if (period?.status === "PAID") throw new AppError("This payroll is already paid. The deduction must remain in the audit history.",409);
+ await tx.salaryDeduction.delete({where:{id}});
+ if (period && ["CALCULATED","APPROVED","FINALIZED","PARTIALLY_PAID"].includes(period.status)) await tx.payrollPeriod.update({ where: { id: period.id }, data: { recalculationPending: true } });
+ await writeAudit(tx,{companyId,actorUserId:actorId,action:"DELETE",module:"payroll",resource:"salary_deduction",resourceId:id,metadata:{employeeId:row.employeeId,amount:money(row.amount),reason:row.reason,status:row.status}}); return {id,deleted:true};
 });

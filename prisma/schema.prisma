@@ -1791,6 +1791,7 @@ model SalaryDeduction {
   payrollPeriod    PayrollPeriod?        @relation(fields: [payrollPeriodId], references: [id], onDelete: SetNull)
 
   @@index([companyId, deductionDate, status])
+  @@index([companyId, status, deductionDate, createdAt])
   @@index([companyId, employeeId, status])
   @@index([companyId, payrollPeriodId, status])
   @@map("salary_deductions")
