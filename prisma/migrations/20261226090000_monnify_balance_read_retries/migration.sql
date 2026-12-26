@@ -1,0 +1,2 @@
+-- No database schema changes are required for Monnify read-only balance retries.
+-- This migration records the backend reliability release for deployment traceability.

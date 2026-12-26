@@ -41,7 +41,14 @@ export function startProviderFundingMonitor({ intervalMs } = {}) {
         try {
           await getMonnifyFundingStatus(row.companyId);
         } catch (error) {
-          logger.warn({ companyId: row.companyId, error: error?.message }, "Monnify funding monitor refresh failed");
+          logger.warn({
+            companyId: row.companyId,
+            error: error?.message,
+            httpStatus: error?.statusCode || error?.details?.httpStatus || null,
+            providerCode: error?.details?.providerCode || error?.code || null,
+            providerMessage: error?.details?.providerMessage || null,
+            request: error?.details?.request || null,
+          }, "Monnify funding monitor refresh failed");
         }
       }
     } catch (error) {

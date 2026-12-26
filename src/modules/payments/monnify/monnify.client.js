@@ -65,7 +65,31 @@ export async function monnifyRequest(connection, method, path, { data, params } 
       );
     }
     requestDiagnostic = { method: String(method).toUpperCase(), path, query: safeParams || null };
-    const response = await axios({ method, url: `${root}${path}`, data, params, timeout: 30000, headers: { Authorization: `Bearer ${login.data.responseBody.accessToken}`, "Content-Type": "application/json" } });
+    const requestConfig = { method, url: `${root}${path}`, data, params, timeout: 30000, headers: { Authorization: `Bearer ${login.data.responseBody.accessToken}`, "Content-Type": "application/json" } };
+    const normalizedMethod = String(method).toUpperCase();
+    // Only retry idempotent reads. Never automatically retry transfers, OTP,
+    // payment initialization, or any other POST request.
+    const maxAttempts = normalizedMethod === "GET" ? 3 : 1;
+    let response;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        response = await axios(requestConfig);
+        break;
+      } catch (requestError) {
+        const status = Number(requestError?.response?.status || 0);
+        const networkCode = String(requestError?.code || "").toUpperCase();
+        const retryable = normalizedMethod === "GET" && (
+          [502, 503, 504].includes(status)
+          || (!requestError?.response && ["ECONNRESET", "ETIMEDOUT", "ECONNABORTED", "EAI_AGAIN"].includes(networkCode))
+        );
+        if (!retryable || attempt === maxAttempts) throw requestError;
+        const retryAfter = Number(requestError?.response?.headers?.["retry-after"]);
+        const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+          ? Math.min(5000, Math.max(500, retryAfter * 1000))
+          : 500 * (2 ** (attempt - 1));
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
     return unwrap(response);
   } catch (error) {
     if (error instanceof AppError) {
