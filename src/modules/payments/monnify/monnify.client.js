@@ -4,7 +4,50 @@ import { decryptMonnifySecret } from "./monnify.crypto.js";
 import { monnifyFailureMessage } from "./monnify.utils.js";
 import { unwrapMonnifyTransactionRows } from "./monnify.reconciliation.utils.js";
 
-const baseUrl = (environment) => environment === "live" ? "https://api.monnify.com" : "https://sandbox.monnify.com";
+const baseUrl = (environment) => {
+  const normalized = String(environment || "sandbox").trim().toLowerCase();
+  if (normalized === "live" || normalized === "production") return "https://api.monnify.com";
+  if (normalized === "sandbox" || normalized === "test") return "https://sandbox.monnify.com";
+  throw new AppError("The saved Monnify environment is invalid. Select Sandbox or Live and save the connection again.", 503, { code: "MONNIFY_ENVIRONMENT_INVALID" });
+};
+
+export const isTemporaryMonnifyTransportFailure = (error) => {
+  const status = Number(error?.response?.status || 0);
+  const code = String(error?.code || "").toUpperCase();
+  return [502, 503, 504].includes(status)
+    || (!error?.response && ["ECONNRESET", "ETIMEDOUT", "ECONNABORTED", "EAI_AGAIN", "ENETUNREACH"].includes(code));
+};
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function monnifyLogin(root, auth) {
+  const maxAttempts = 3;
+  let lastError;
+  let attempts = 0;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    attempts = attempt;
+    try {
+      const response = await axios.post(`${root}/api/v1/auth/login`, {}, {
+        headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/json" },
+        timeout: 20000,
+      });
+      return response;
+    } catch (error) {
+      lastError = error;
+      // Authentication only creates a short-lived access token. Retrying this
+      // request is safe; transfer, payroll, payment and OTP POST requests are
+      // deliberately never retried by this helper.
+      if (!isTemporaryMonnifyTransportFailure(error) || attempt === maxAttempts) break;
+      const retryAfter = Number(error?.response?.headers?.["retry-after"]);
+      const delay = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(5000, Math.max(500, retryAfter * 1000))
+        : 500 * (2 ** (attempt - 1));
+      await wait(delay);
+    }
+  }
+  if (lastError) lastError.monnifyAuthAttempts = attempts;
+  throw lastError;
+}
 const shouldTryLegacyDisbursementPath = (error) => {
   const status = Number(error?.statusCode || 0);
   const providerCode = String(error?.details?.providerCode || error?.code || "").toUpperCase();
@@ -40,9 +83,9 @@ export async function monnifyRequest(connection, method, path, { data, params } 
   const auth = Buffer.from(`${apiKey}:${apiSecret}`).toString("base64");
   const root = baseUrl(connection.environment);
   const safeParams = params ? Object.fromEntries(Object.entries(params).map(([key, value]) => [key, key.toLowerCase().includes("account") ? `••••${String(value || "").slice(-4)}` : value])) : undefined;
-  let requestDiagnostic = { method: "POST", path: "/api/v1/auth/login", query: null };
+  let requestDiagnostic = { method: "POST", path: "/api/v1/auth/login", query: null, phase: "AUTHENTICATION", environment: String(connection.environment || "sandbox").trim().toLowerCase(), apiHost: new URL(root).host };
   try {
-    const login = await axios.post(`${root}/api/v1/auth/login`, {}, { headers: { Authorization: `Basic ${auth}` }, timeout: 20000 });
+    const login = await monnifyLogin(root, auth);
     if (!login.data?.requestSuccessful || !login.data?.responseBody?.accessToken) {
       const providerCode = String(login.data?.responseCode || "MONNIFY_AUTHENTICATION_FAILED");
       throw new AppError(
@@ -108,6 +151,10 @@ export async function monnifyRequest(connection, method, path, { data, params } 
           provider: "MONNIFY",
           providerCode,
           providerMessage: body?.responseMessage || null,
+          upstreamHttpStatus: error?.response?.status || null,
+          authAttempts: error?.monnifyAuthAttempts || 1,
+          environment: String(connection.environment || "sandbox").trim().toLowerCase(),
+          apiHost: new URL(root).host,
           request: requestDiagnostic,
           providerResponse: body && typeof body === "object" ? {
             requestSuccessful: body.requestSuccessful ?? null,

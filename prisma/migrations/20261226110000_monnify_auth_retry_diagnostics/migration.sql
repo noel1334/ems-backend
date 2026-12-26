@@ -1,0 +1,1 @@
+-- Monnify authentication retry and diagnostics release; no database schema change required.
