@@ -1,5 +1,8 @@
 import axios from "axios";
+import { createHash } from "node:crypto";
+import { createMonnifyTokenCache } from "./monnify.token-cache.js";
 import AppError from "../../../common/errors/AppError.js";
+import logger from "../../../config/logger.js";
 import { decryptMonnifySecret } from "./monnify.crypto.js";
 import { monnifyFailureMessage } from "./monnify.utils.js";
 import { unwrapMonnifyTransactionRows } from "./monnify.reconciliation.utils.js";
@@ -48,6 +51,57 @@ async function monnifyLogin(root, auth) {
   if (lastError) lastError.monnifyAuthAttempts = attempts;
   throw lastError;
 }
+async function fetchMonnifyAccessToken({ root, auth }) {
+  const authResponse = await monnifyLogin(root, auth);
+  const body = authResponse?.data;
+  if (!body?.requestSuccessful || !body?.responseBody?.accessToken) {
+    const providerCode = String(body?.responseCode || "MONNIFY_AUTHENTICATION_FAILED");
+    throw new AppError(
+      body?.responseMessage || "Monnify authentication failed or did not return an access token.",
+      providerCode === "99" ? 502 : 422,
+      {
+        code: providerCode,
+        details: {
+          provider: "MONNIFY",
+          providerCode,
+          providerMessage: body?.responseMessage || null,
+          providerResponse: {
+            requestSuccessful: body?.requestSuccessful ?? false,
+            responseCode: body?.responseCode || null,
+            responseMessage: body?.responseMessage || null,
+          },
+        },
+      },
+    );
+  }
+  return {
+    accessToken: body.responseBody.accessToken,
+    expiresIn: body.responseBody.expiresIn ?? body.expiresIn ?? 3600,
+  };
+}
+
+const monnifyTokenCache = createMonnifyTokenCache({ login: fetchMonnifyAccessToken });
+const monnifyTokenCacheKey = (root, auth) => createHash("sha256").update(`${root}\0${auth}`).digest("hex");
+
+const safeMonnifyUpstreamDiagnostics = (error) => {
+  const headers = error?.response?.headers || {};
+  const safeHeaders = {};
+  for (const key of ["x-request-id", "x-correlation-id", "cf-ray", "retry-after", "server", "via", "date"]) {
+    const value = headers[key] ?? headers[key.toLowerCase()];
+    if (value != null) safeHeaders[key] = String(value).slice(0, 160);
+  }
+  const body = error?.response?.data;
+  let safeBody = null;
+  if (typeof body === "string") {
+    safeBody = body.replace(/[\r\n\t]+/g, " ").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 300) || null;
+  } else if (body && typeof body === "object") {
+    const allowed = ["status", "error", "message", "responseCode", "responseMessage", "timestamp", "path", "requestId", "traceId"];
+    safeBody = Object.fromEntries(allowed.filter((key) => body[key] != null).map((key) => [key, String(body[key]).slice(0, 200)]));
+    if (!Object.keys(safeBody).length) safeBody = null;
+  }
+  return { safeHeaders, safeBody };
+};
+
 const shouldTryLegacyDisbursementPath = (error) => {
   const status = Number(error?.statusCode || 0);
   const providerCode = String(error?.details?.providerCode || error?.code || "").toUpperCase();
@@ -85,30 +139,10 @@ export async function monnifyRequest(connection, method, path, { data, params } 
   const safeParams = params ? Object.fromEntries(Object.entries(params).map(([key, value]) => [key, key.toLowerCase().includes("account") ? `••••${String(value || "").slice(-4)}` : value])) : undefined;
   let requestDiagnostic = { method: "POST", path: "/api/v1/auth/login", query: null, phase: "AUTHENTICATION", environment: String(connection.environment || "sandbox").trim().toLowerCase(), apiHost: new URL(root).host };
   try {
-    const login = await monnifyLogin(root, auth);
-    if (!login.data?.requestSuccessful || !login.data?.responseBody?.accessToken) {
-      const providerCode = String(login.data?.responseCode || "MONNIFY_AUTHENTICATION_FAILED");
-      throw new AppError(
-        login.data?.responseMessage || "Monnify authentication failed or did not return an access token.",
-        providerCode === "99" ? 502 : 422,
-        {
-          code: providerCode,
-          details: {
-            provider: "MONNIFY",
-            providerCode,
-            providerMessage: login.data?.responseMessage || null,
-            request: requestDiagnostic,
-            providerResponse: {
-              requestSuccessful: login.data?.requestSuccessful ?? false,
-              responseCode: login.data?.responseCode || null,
-              responseMessage: login.data?.responseMessage || null,
-            },
-          },
-        },
-      );
-    }
-    requestDiagnostic = { method: String(method).toUpperCase(), path, query: safeParams || null };
-    const requestConfig = { method, url: `${root}${path}`, data, params, timeout: 30000, headers: { Authorization: `Bearer ${login.data.responseBody.accessToken}`, "Content-Type": "application/json" } };
+    const cacheKey = monnifyTokenCacheKey(root, auth);
+    const accessToken = await monnifyTokenCache.get(cacheKey, { root, auth });
+    requestDiagnostic = { method: String(method).toUpperCase(), path, query: safeParams || null, phase: "PROVIDER_API", environment: String(connection.environment || "sandbox").trim().toLowerCase(), apiHost: new URL(root).host };
+    const requestConfig = { method, url: `${root}${path}`, data, params, timeout: 30000, headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" } };
     const normalizedMethod = String(method).toUpperCase();
     // Only retry idempotent reads. Never automatically retry transfers, OTP,
     // payment initialization, or any other POST request.
@@ -137,10 +171,13 @@ export async function monnifyRequest(connection, method, path, { data, params } 
   } catch (error) {
     if (error instanceof AppError) {
       error.details = { ...(error.details || {}), provider: "MONNIFY", request: error.details?.request || requestDiagnostic };
+      logger.warn({ companyId: connection.companyId || null, error: error.message, httpStatus: error.statusCode || null, providerCode: error.details?.providerCode || error.code || null, authAttempts: error.monnifyAuthAttempts || null, request: error.details?.request || requestDiagnostic }, "Monnify request failed");
       throw error;
     }
     const status = error?.response?.status || 502;
     const body = error?.response?.data;
+    const upstreamDiagnostics = safeMonnifyUpstreamDiagnostics(error);
+    logger.warn({ companyId: connection.companyId || null, error: error?.message, upstreamHttpStatus: error?.response?.status || null, upstreamErrorCode: error?.code || null, authAttempts: error?.monnifyAuthAttempts || 1, request: requestDiagnostic, upstreamHeaders: upstreamDiagnostics.safeHeaders, upstreamBody: upstreamDiagnostics.safeBody }, "Monnify upstream request failed");
     const providerCode = String(body?.responseCode || "MONNIFY_UPSTREAM_ERROR");
     throw new AppError(
       body?.responseCode ? monnifyFailureMessage(providerCode, body?.responseMessage) : (error.message || "Unable to reach Monnify."),
@@ -152,6 +189,9 @@ export async function monnifyRequest(connection, method, path, { data, params } 
           providerCode,
           providerMessage: body?.responseMessage || null,
           upstreamHttpStatus: error?.response?.status || null,
+          upstreamErrorCode: error?.code || null,
+          upstreamHeaders: upstreamDiagnostics.safeHeaders,
+          upstreamBody: upstreamDiagnostics.safeBody,
           authAttempts: error?.monnifyAuthAttempts || 1,
           environment: String(connection.environment || "sandbox").trim().toLowerCase(),
           apiHost: new URL(root).host,

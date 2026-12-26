@@ -1,0 +1,2 @@
+-- Monnify access-token reuse and funding-monitor scheduling release.
+-- No database schema changes are required; the access-token cache is process-local.

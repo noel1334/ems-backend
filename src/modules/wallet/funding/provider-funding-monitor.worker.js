@@ -11,6 +11,7 @@ import { getFundingStatus as getMonnifyFundingStatus } from "../../payments/monn
  */
 export function startProviderFundingMonitor({ intervalMs } = {}) {
   const enabled = String(process.env.PROVIDER_FUNDING_MONITOR_ENABLED ?? "true").trim().toLowerCase() !== "false";
+  const monnifyMonitorEnabled = String(process.env.MONNIFY_FUNDING_MONITOR_ENABLED ?? "false").trim().toLowerCase() === "true";
   if (!enabled) return () => {};
 
   const configured = Number(intervalMs ?? process.env.PROVIDER_FUNDING_MONITOR_INTERVAL_MS ?? 900000);
@@ -24,7 +25,7 @@ export function startProviderFundingMonitor({ intervalMs } = {}) {
     try {
       const [paystackRows, monnifyRows] = await Promise.all([
         prisma.companyPaystackConnection.findMany({ where: { isActive: true }, select: { companyId: true } }),
-        prisma.companyMonnifyConnection.findMany({ where: { isActive: true }, select: { companyId: true } }),
+        monnifyMonitorEnabled ? prisma.companyMonnifyConnection.findMany({ where: { isActive: true }, select: { companyId: true } }) : Promise.resolve([]),
       ]);
 
       for (const row of paystackRows) {
