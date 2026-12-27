@@ -11,6 +11,9 @@ import { getFundingStatus as getMonnifyFundingStatus } from "../../payments/monn
  */
 export function startProviderFundingMonitor({ intervalMs } = {}) {
   const enabled = String(process.env.PROVIDER_FUNDING_MONITOR_ENABLED ?? "true").trim().toLowerCase() !== "false";
+  // Monnify login was being called for every active connection on each boot
+  // and monitor sweep. Keep Paystack monitoring enabled, but make background
+  // Monnify polling explicitly opt-in; the Wallet Refresh action remains live.
   const monnifyMonitorEnabled = String(process.env.MONNIFY_FUNDING_MONITOR_ENABLED ?? "false").trim().toLowerCase() === "true";
   if (!enabled) return () => {};
 

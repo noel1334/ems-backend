@@ -5,71 +5,45 @@ describe("Monnify access-token cache", () => {
   it("reuses a token for the same credential fingerprint", async () => {
     const login = vi.fn().mockResolvedValue({ accessToken: "token-a", expiresIn: 3600 });
     const cache = createMonnifyTokenCache({ login });
-
-    await expect(cache.get("fingerprint-a", { companyId: "one" })).resolves.toBe("token-a");
-    await expect(cache.get("fingerprint-a", { companyId: "one" })).resolves.toBe("token-a");
-
-    expect(login).toHaveBeenCalledTimes(1);
-  });
-
-  it("deduplicates simultaneous logins for the same credentials", async () => {
-    let finishLogin;
-    const login = vi.fn(() => new Promise((resolve) => { finishLogin = resolve; }));
-    const cache = createMonnifyTokenCache({ login });
-
-    const first = cache.get("fingerprint-a", {});
-    const second = cache.get("fingerprint-a", {});
-    await Promise.resolve();
-    expect(login).toHaveBeenCalledTimes(1);
-
-    finishLogin({ accessToken: "shared-token", expiresIn: 3600 });
-    await expect(Promise.all([first, second])).resolves.toEqual(["shared-token", "shared-token"]);
-  });
-
-  it("does not share tokens across different credential fingerprints", async () => {
-    const login = vi.fn()
-      .mockResolvedValueOnce({ accessToken: "token-a", expiresIn: 3600 })
-      .mockResolvedValueOnce({ accessToken: "token-b", expiresIn: 3600 });
-    const cache = createMonnifyTokenCache({ login });
-
     await expect(cache.get("fingerprint-a", {})).resolves.toBe("token-a");
-    await expect(cache.get("fingerprint-b", {})).resolves.toBe("token-b");
-    expect(login).toHaveBeenCalledTimes(2);
+    await expect(cache.get("fingerprint-a", {})).resolves.toBe("token-a");
+    expect(login).toHaveBeenCalledTimes(1);
   });
-
-  it("refreshes tokens before their advertised expiry", async () => {
-    let clock = 1_000;
-    const login = vi.fn()
-      .mockResolvedValueOnce({ accessToken: "first", expiresIn: 120 })
-      .mockResolvedValueOnce({ accessToken: "second", expiresIn: 120 });
-    const cache = createMonnifyTokenCache({ login, now: () => clock, safetyWindowMs: 10_000, fallbackTtlMs: 55 * 60_000 });
-
-    await expect(cache.get("fingerprint-a", {})).resolves.toBe("first");
-    clock += 111_000;
-    await expect(cache.get("fingerprint-a", {})).resolves.toBe("second");
-    expect(login).toHaveBeenCalledTimes(2);
-  });
-
-  it("allows a failed login to be attempted again", async () => {
-    const login = vi.fn()
-      .mockRejectedValueOnce(new Error("temporary provider failure"))
-      .mockResolvedValueOnce({ accessToken: "recovered", expiresIn: 3600 });
+  it("deduplicates simultaneous logins", async () => {
+    let resolve;
+    const login = vi.fn(() => new Promise((r) => { resolve = r; }));
     const cache = createMonnifyTokenCache({ login });
-
-    await expect(cache.get("fingerprint-a", {})).rejects.toThrow("temporary provider failure");
-    await expect(cache.get("fingerprint-a", {})).resolves.toBe("recovered");
+    const a = cache.get("same", {}); const b = cache.get("same", {});
+    await Promise.resolve(); resolve({ accessToken: "shared", expiresIn: 3600 });
+    await expect(Promise.all([a, b])).resolves.toEqual(["shared", "shared"]);
+    expect(login).toHaveBeenCalledTimes(1);
+  });
+  it("does not share tokens between different credentials", async () => {
+    const login = vi.fn(async ({ label }) => ({ accessToken: label, expiresIn: 3600 }));
+    const cache = createMonnifyTokenCache({ login });
+    await expect(cache.get("a", { label: "A" })).resolves.toBe("A");
+    await expect(cache.get("b", { label: "B" })).resolves.toBe("B");
     expect(login).toHaveBeenCalledTimes(2);
   });
-
-  it("supports explicit token invalidation", async () => {
-    const login = vi.fn()
-      .mockResolvedValueOnce({ accessToken: "first", expiresIn: 3600 })
-      .mockResolvedValueOnce({ accessToken: "second", expiresIn: 3600 });
+  it("expires a token before provider expiry", async () => {
+    let time = 1000;
+    const login = vi.fn().mockResolvedValue({ accessToken: "short", expiresIn: 2 });
+    const cache = createMonnifyTokenCache({ login, now: () => time, safetyWindowMs: 500, fallbackTtlMs: 5000 });
+    await cache.get("a", {});
+    time += 1600;
+    await cache.get("a", {});
+    expect(login).toHaveBeenCalledTimes(2);
+  });
+  it("allows retry after a failed login", async () => {
+    const login = vi.fn().mockRejectedValueOnce(new Error("temporary")).mockResolvedValue({ accessToken: "recovered", expiresIn: 3600 });
     const cache = createMonnifyTokenCache({ login });
-
-    await cache.get("fingerprint-a", {});
-    cache.invalidate("fingerprint-a");
-    await expect(cache.get("fingerprint-a", {})).resolves.toBe("second");
+    await expect(cache.get("a", {})).rejects.toThrow("temporary");
+    await expect(cache.get("a", {})).resolves.toBe("recovered");
+  });
+  it("invalidates a token", async () => {
+    const login = vi.fn().mockResolvedValue({ accessToken: "token", expiresIn: 3600 });
+    const cache = createMonnifyTokenCache({ login });
+    await cache.get("a", {}); cache.invalidate("a"); await cache.get("a", {});
     expect(login).toHaveBeenCalledTimes(2);
   });
 });
