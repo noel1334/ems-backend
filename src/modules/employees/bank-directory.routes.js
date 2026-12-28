@@ -20,7 +20,7 @@ router.get("/monnify", requireEmployeeProfilePermission("READ"), asyncHandler(as
 }));
 router.post("/monnify/resolve", requireEmployeeProfilePermission("UPDATE"), asyncHandler(async (req, res) => {
   const companyId = req.tenant?.id ?? req.user?.companyId;
-  const data = await monnifyService.resolveMonnifyAccount(companyId, req.body?.accountNumber, req.body?.bankCode);
+  const data = await monnifyService.resolveMonnifyAccount(companyId, req.body?.accountNumber, req.body?.bankCode, req.body?.bankName);
   return res.status(200).json({ success: true, message: "Monnify beneficiary verified", data });
 }));
 router.post("/resolve", requireEmployeeProfilePermission("UPDATE"), asyncHandler(async (req, res) => {

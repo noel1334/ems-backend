@@ -49,7 +49,7 @@ router.post(
     "/bank-directory/monnify/resolve",
     requireEmployeeProfilePermission("UPDATE"),
     asyncHandler(async (req, res) => {
-        const data = await resolveMonnifyAccount(req.tenant.id, req.body?.accountNumber, req.body?.bankCode);
+        const data = await resolveMonnifyAccount(req.tenant.id, req.body?.accountNumber, req.body?.bankCode, req.body?.bankName);
         return res.status(200).json({ success: true, message: "Monnify account verified", data });
     })
 );

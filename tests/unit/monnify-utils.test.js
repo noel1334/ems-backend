@@ -3,6 +3,7 @@ import {
   canonicalMonnifyBankName,
   monnifyFailureMessage,
   normalizeMonnifyBanks,
+  findMonnifyBanksByName,
 } from "../../src/modules/payments/monnify/monnify.utils.js";
 
 describe("Monnify beneficiary safeguards", () => {
@@ -12,6 +13,40 @@ describe("Monnify beneficiary safeguards", () => {
     expect(canonicalMonnifyBankName("Moniepoint MFB")).toBe(canonicalMonnifyBankName("Moniepoint MFB"));
     expect(canonicalMonnifyBankName("Loma MFB")).toBe(canonicalMonnifyBankName("Loma Microfinance Bank"));
     expect(canonicalMonnifyBankName("OPay Digital Services Limited")).toBe(canonicalMonnifyBankName("OPay"));
+  });
+
+  it("matches both Monnify OPay directory labels to the OPay institution without merging their codes", () => {
+    const banks = normalizeMonnifyBanks([
+      { name: "OPAY 3", code: "999992" },
+      { name: "PAYCOM (OPAY)", code: "305" },
+    ]);
+
+    expect(canonicalMonnifyBankName("OPay Digital Services Limited")).toBe("opay");
+    expect(canonicalMonnifyBankName("OPAY 3")).toBe("opay");
+    expect(canonicalMonnifyBankName("PAYCOM (OPAY)")).toBe("opay");
+    expect(findMonnifyBanksByName(banks, "OPay")).toEqual(banks);
+    expect(banks.map((bank) => bank.code)).toEqual(["999992", "305"]);
+  });
+
+  it("supports existing institution aliases when comparing a saved bank name to Monnify's directory", () => {
+    const banks = normalizeMonnifyBanks([{ name: "Guaranty Trust Bank Plc", code: "058" }]);
+    const aliases = new Map([["gtbank", "guarantytrust"], ["guarantytrust", "guarantytrust"]]);
+    const normalizeWithAliases = (value) => {
+      const key = canonicalMonnifyBankName(value);
+      return aliases.get(key) || key;
+    };
+
+    expect(findMonnifyBanksByName(banks, "GTBank", normalizeWithAliases)).toEqual(banks);
+  });
+
+  it("does not match an OPay code to an unrelated institution", () => {
+    const banks = normalizeMonnifyBanks([
+      { name: "OPAY 3", code: "999992" },
+      { name: "Access Bank", code: "044" },
+    ]);
+
+    expect(findMonnifyBanksByName(banks, "Access Bank")).toEqual([{ name: "Access Bank", code: "044" }]);
+    expect(findMonnifyBanksByName(banks, "OPay")).toEqual([{ name: "OPAY 3", code: "999992" }]);
   });
 
   it("normalizes the current Monnify bank-directory response and preserves directory codes", () => {

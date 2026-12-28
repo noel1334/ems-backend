@@ -5,7 +5,7 @@ export const save = async (req,res) => ok(res, await service.saveConnection(req.
 export const remove = async (req,res) => ok(res, await service.removeConnection(req.user.companyId));
 export const test = async (req,res) => ok(res, await service.testConnection(req.user.companyId));
 export const banks = async (req,res) => ok(res, await service.listBanks(req.user.companyId));
-export const validate = async (req,res) => ok(res, await service.validateAccount(req.user.companyId, req.body.accountNumber, req.body.bankCode));
+export const validate = async (req,res) => ok(res, await service.validateAccount(req.user.companyId, req.body.accountNumber, req.body.bankCode, req.body.bankName ?? null));
 export const submit = async (req,res) => ok(res, await service.submitBatch(req.user.companyId, req.body.payrollPeriodId, req.user.userId, req.body), 202);
 export const authorize = async (req,res) => ok(res, await service.authorizeBatch(req.user.companyId, req.params.id, req.body.otp));
 export const refresh = async (req,res) => ok(res, await service.refreshBatch(req.user.companyId, req.params.id));

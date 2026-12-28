@@ -84,7 +84,7 @@ export const addBankAccountService = async ({
     if (data.paystackBankCode) await validateProviderBankCode("PAYSTACK", data.paystackBankCode);
     if (data.flutterwaveBankCode) await validateProviderBankCode("FLUTTERWAVE", data.flutterwaveBankCode);
     const verifiedMonnify = data.monnifyBankCode
-        ? await resolveMonnifyAccount(companyId, data.accountNumber, data.monnifyBankCode)
+        ? await resolveMonnifyAccount(companyId, data.accountNumber, data.monnifyBankCode, data.bankName)
         : null;
 
     return prisma.$transaction(
@@ -194,7 +194,7 @@ export const updateBankAccountService = async ({
         // unverified beneficiary on an ordinary bank-account save. A Paystack or
         // Flutterwave code-only edit must never depend on Monnify availability.
         try {
-            const verified = await resolveMonnifyAccount(companyId, nextAccountNumber, nextMonnifyCode);
+            const verified = await resolveMonnifyAccount(companyId, nextAccountNumber, nextMonnifyCode, data.bankName ?? existing.bankName);
             updateData.monnifyBankCode = verified.bankCode;
             updateData.monnifyVerifiedAt = new Date(verified.verifiedAt);
             updateData.accountName = verified.accountName;

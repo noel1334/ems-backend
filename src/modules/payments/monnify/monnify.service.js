@@ -4,7 +4,7 @@ import prisma from "../../../config/database.js";
 import AppError from "../../../common/errors/AppError.js";
 import { encryptMonnifySecret, decryptMonnifySecret } from "./monnify.crypto.js";
 import { monnifyEndpoints } from "./monnify.client.js";
-import { canonicalMonnifyBankName, normalizeMonnifyBanks } from "./monnify.utils.js";
+import { canonicalMonnifyBankName, findMonnifyBanksByName, normalizeMonnifyBanks } from "./monnify.utils.js";
 import { creditWalletInTransaction } from "../../wallet/wallet.service.js";
 import { claimPayrollFundingRoute } from "../../payroll/payroll.funding-route.service.js";
 import {
@@ -260,7 +260,7 @@ export async function listBanks(companyId) {
   return { environment: row.environment, banks };
 }
 
-export async function validateAccount(companyId, accountNumber, bankCode) {
+export async function validateAccount(companyId, accountNumber, bankCode, bankName = null) {
   const number = String(accountNumber || "").trim();
   const code = String(bankCode || "").trim();
   if (!/^\d{10}$/.test(number) || !/^\d{2,10}$/.test(code)) {
@@ -271,6 +271,13 @@ export async function validateAccount(companyId, accountNumber, bankCode) {
   const banks = normalizeMonnifyBanks(await monnifyEndpoints.banks(connection));
   const selectedBank = banks.find((bank) => bank.code === code);
   if (!selectedBank) throw new AppError("The selected bank code is not present in the current Monnify bank directory. Reload the bank list and select the bank again.", 400, { code: "MONNIFY_BANK_CODE_NOT_IN_DIRECTORY" });
+  if (String(bankName || "").trim() && bankMatchKey(selectedBank.name) !== bankMatchKey(bankName)) {
+    throw new AppError(
+      `The selected Monnify code belongs to ${selectedBank.name}, not ${String(bankName).trim()}. Select a code from the Monnify directory for the saved bank.`,
+      422,
+      { code: "MONNIFY_BANK_CODE_BANK_NAME_MISMATCH", details: { selectedBankName: selectedBank.name } },
+    );
+  }
 
   const resolved = await monnifyEndpoints.validateAccount(connection, number, selectedBank.code);
   const accountName = String(resolved?.accountName ?? resolved?.account_name ?? resolved?.name ?? "").trim();
@@ -296,44 +303,10 @@ export async function validateAccount(companyId, accountNumber, bankCode) {
 
 // Shared employee-profile adapter: always resolves against this tenant's Monnify
 // connection and returns a server-generated verification timestamp.
-export async function resolveMonnifyAccount(companyId, accountNumber, bankCode) {
-  const resolved = await validateAccount(companyId, accountNumber, bankCode);
+export async function resolveMonnifyAccount(companyId, accountNumber, bankCode, bankName = null) {
+  const resolved = await validateAccount(companyId, accountNumber, bankCode, bankName);
   return { ...resolved, verifiedAt: new Date().toISOString() };
 }
-
-const resolveBatchBank = (transaction, banks, index) => {
-  const bankName = String(transaction.bankName || "").trim();
-  const suppliedCode = String(transaction.bankCode || "").trim();
-  let bank = null;
-
-  if (suppliedCode) {
-    // First trust a code only when it exists in Monnify's own current directory.
-    bank = banks.find((candidate) => candidate.code === suppliedCode) || null;
-    // Older records may contain a NIP/other-provider code (for example, Moniepoint
-    // NIP 090405) in the Monnify field. Never submit that foreign code. If the
-    // employee's saved bank name maps uniquely to Monnify's directory, use the
-    // Monnify-issued code (Moniepoint MFB is 50515 in the current directory).
-    if (!bank && bankName) {
-      const bankKey = bankMatchKey(bankName);
-      const matches = banks.filter((candidate) => bankMatchKey(candidate.name) === bankKey);
-      bank = matches.length === 1 ? matches[0] : null;
-    }
-  } else if (bankName) {
-    // Backward compatibility for older employee accounts without a saved Monnify code.
-    const bankKey = bankMatchKey(bankName);
-    const matches = banks.filter((candidate) => bankMatchKey(candidate.name) === bankKey);
-    bank = matches.length === 1 ? matches[0] : null;
-  }
-
-  if (!bank) {
-    const label = String(transaction.employeeName || transaction.employee || `transaction ${index + 1}`).trim();
-    throw new AppError(`${label}: bank name is not matched in Monnify's current directory. Select the bank from the directory; do not guess or change its code.`, 422, { code: "MONNIFY_BANK_NOT_MAPPED" });
-  }
-  if (suppliedCode && suppliedCode !== bank.code) {
-    throw new AppError(`The supplied bank code for ${transaction.employeeName || `transaction ${index + 1}`} does not match the selected bank in Monnify's directory.`, 422, { code: "MONNIFY_BANK_CODE_MISMATCH" });
-  }
-  return bank;
-};
 
 export async function submitBatch(companyId, payrollPeriodId, userId, input) {
   const connection = await requiredConnection(companyId);
@@ -369,12 +342,13 @@ export async function submitBatch(companyId, payrollPeriodId, userId, input) {
     if (!/^\d{10}$/.test(accountNumber)) return { ...base, validationError: "The bank account number must contain exactly 10 digits.", validationCode: "MONNIFY_ACCOUNT_NUMBER_INVALID" };
     if (accountName.length < 2) return { ...base, validationError: "The saved bank account name is missing or invalid.", validationCode: "MONNIFY_ACCOUNT_NAME_MISSING" };
     if (!Number.isFinite(amount) || amount <= 0) return { ...base, validationError: "The salary amount must be a positive number.", validationCode: "MONNIFY_SALARY_AMOUNT_INVALID" };
-    try {
-      const bank = resolveBatchBank(transaction, banks, index);
-      return { ...base, bankName: bank.name, bankCode: bank.code };
-    } catch (error) {
-      return { ...base, validationError: String(error?.message || "The employee bank could not be mapped to Monnify."), validationCode: error?.code || "MONNIFY_BANK_NOT_MAPPED" };
-    }
+    // Do not trust a stored code here. The same resolver used by payroll preview
+    // checks the code against the saved bank name and verifies any aliases live.
+    return {
+      ...base,
+      bankName: String(transaction.bankName || "").trim(),
+      bankCode: String(transaction.bankCode || "").trim(),
+    };
   });
 
   // A blocked employee does not cancel other employees. Re-run Name Enquiry for every
@@ -382,17 +356,20 @@ export async function submitBatch(companyId, payrollPeriodId, userId, input) {
   const validationResults = await mapWithConcurrency(prepared, 5, async (transaction) => {
     if (transaction.validationError) return transaction;
     try {
-      const response = await monnifyEndpoints.validateAccount(connection, transaction.accountNumber, transaction.bankCode);
-      const verifiedName = String(response?.accountName ?? response?.account_name ?? response?.name ?? "").trim();
-      const verifiedAccountNumber = String(response?.accountNumber ?? response?.account_number ?? transaction.accountNumber).trim();
-      const verifiedBankCode = String(response?.bankCode ?? response?.bank_code ?? transaction.bankCode).trim();
-      if (verifiedName.length < 2 || verifiedAccountNumber !== transaction.accountNumber || verifiedBankCode !== transaction.bankCode) {
-        throw new AppError("Monnify did not return a complete matching beneficiary record.", 422, { code: "MONNIFY_BENEFICIARY_RESPONSE_MISMATCH" });
-      }
-      if (!accountNamesCompatible(transaction.savedAccountName, verifiedName)) {
-        throw new AppError(`The saved account name does not sufficiently match Monnify's verified name (${verifiedName}).`, 422, { code: "MONNIFY_ACCOUNT_NAME_MISMATCH" });
-      }
-      return { ...transaction, verifiedAccountName: verifiedName };
+      const verified = await verifyMonnifyBeneficiaryBank({
+        connection,
+        banks,
+        bankName: transaction.bankName,
+        suppliedBankCode: transaction.bankCode,
+        accountNumber: transaction.accountNumber,
+        savedAccountName: transaction.savedAccountName,
+      });
+      return {
+        ...transaction,
+        bankName: verified.bank.name,
+        bankCode: String(verified.bank.code),
+        verifiedAccountName: verified.verifiedName,
+      };
     } catch (error) {
       return { ...transaction, validationError: String(error?.message || "Monnify could not verify this beneficiary."), validationCode: error?.code || "MONNIFY_VALIDATION_FAILED" };
     }
@@ -500,6 +477,113 @@ const bankMatchKey = (value) => {
   return monnifyBankAliases.get(key) || key;
 };
 
+/**
+ * Resolve and verify the exact Monnify directory code for a beneficiary.
+ * A saved code is never trusted only because it exists: when a bank name is
+ * present, its directory institution must match that name. If the directory
+ * contains multiple aliases (notably OPay), Name Enquiry is tried against each
+ * provider-issued code and EMS accepts only an unambiguous successful match.
+ */
+const verifyMonnifyBeneficiaryBank = async ({ connection, banks, bankName, suppliedBankCode, accountNumber, savedAccountName }) => {
+  const suppliedCode = String(suppliedBankCode || "").trim();
+  const normalizedBankName = String(bankName || "").trim();
+  if (!normalizedBankName) {
+    throw new AppError(
+      "The employee's bank name is missing. Update the bank name and choose its entry from the company's Monnify directory before payroll can be submitted.",
+      422,
+      { code: "MONNIFY_BANK_NAME_MISSING" },
+    );
+  }
+  if (!String(savedAccountName || "").trim()) {
+    throw new AppError(
+      "The employee's saved bank account name is missing. Verify and save the account name before submitting payroll.",
+      422,
+      { code: "MONNIFY_ACCOUNT_NAME_MISSING" },
+    );
+  }
+  const matchingBanks = findMonnifyBanksByName(banks, normalizedBankName, bankMatchKey)
+    .filter((bank) => bank && String(bank.code || "").trim());
+  const savedCodeBank = suppliedCode
+    ? banks.find((bank) => String(bank.code || "").trim() === suppliedCode) || null
+    : null;
+
+  const candidates = matchingBanks;
+  if (!candidates.length) {
+    if (savedCodeBank && String(bankName || "").trim()) {
+      throw new AppError(
+        `The saved Monnify code ${suppliedCode} belongs to ${savedCodeBank.name}, not the employee's saved bank ${String(bankName).trim()}. Select the employee's bank from Monnify's directory and verify it before retrying.`,
+        422,
+        { code: "MONNIFY_BANK_CODE_BANK_NAME_MISMATCH", details: { suppliedBankCode: suppliedCode, directoryBankName: savedCodeBank.name } },
+      );
+    }
+    throw new AppError(
+      `The saved bank name ${String(bankName || "(missing)").trim()} could not be matched to Monnify's current bank directory. Refresh the Monnify bank list and select the exact bank for this employee.`,
+      422,
+      { code: "MONNIFY_BANK_NOT_MAPPED" },
+    );
+  }
+
+  // Test the saved code first for a responsive UI, then check the remaining
+  // aliases. The code stays a string so leading zeroes are never lost.
+  const orderedCandidates = [...candidates].sort((a, b) => {
+    if (String(a.code) === suppliedCode) return -1;
+    if (String(b.code) === suppliedCode) return 1;
+    return String(a.name).localeCompare(String(b.name));
+  });
+  const verified = [];
+  const failures = [];
+
+  for (const bank of orderedCandidates) {
+    try {
+      const response = await monnifyEndpoints.validateAccount(connection, accountNumber, String(bank.code));
+      const verifiedName = String(response?.accountName ?? response?.account_name ?? response?.name ?? "").trim();
+      const verifiedNumber = String(response?.accountNumber ?? response?.account_number ?? accountNumber).trim();
+      const verifiedCode = String(response?.bankCode ?? response?.bank_code ?? bank.code).trim();
+      if (verifiedName.length < 2 || verifiedNumber !== accountNumber || verifiedCode !== String(bank.code)) {
+        throw new AppError("Monnify did not return a complete matching beneficiary record for this bank code.", 422, {
+          code: "MONNIFY_BENEFICIARY_RESPONSE_MISMATCH",
+        });
+      }
+      if (savedAccountName && !accountNamesCompatible(savedAccountName, verifiedName)) {
+        throw new AppError(`The saved account name does not sufficiently match Monnify's verified name (${verifiedName}). Confirm the employee's bank details.`, 422, {
+          code: "MONNIFY_ACCOUNT_NAME_MISMATCH",
+        });
+      }
+      verified.push({ bank, verifiedName });
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+
+  // When a code was explicitly selected from this company's live Monnify list,
+  // prefer it only if it passed Name Enquiry and matches the saved institution.
+  const selectedVerified = verified.find((item) => String(item.bank.code) === suppliedCode);
+  if (selectedVerified) {
+    return { ...selectedVerified, bankCodeRecovered: false };
+  }
+  if (verified.length === 1) {
+    return { ...verified[0], bankCodeRecovered: String(verified[0].bank.code) !== suppliedCode };
+  }
+  if (verified.length > 1) {
+    throw new AppError(
+      "More than one Monnify bank-directory entry passed Name Enquiry for this beneficiary. Select the exact bank entry shown in the employee's Monnify bank selector; EMS will not guess between provider codes.",
+      422,
+      { code: "MONNIFY_BANK_CODE_AMBIGUOUS", details: { matchingDirectoryEntries: verified.map((item) => ({ bankName: item.bank.name, bankCode: item.bank.code })) } },
+    );
+  }
+
+  const bankCodeFailures = failures.filter((error) => /invalid bank code|unknown destination bank code/i.test(String(error?.message || "")));
+  if (bankCodeFailures.length && failures.length === orderedCandidates.length) {
+    throw new AppError(
+      "Monnify rejected the bank code for this beneficiary. Refresh the company's Monnify bank directory, edit the employee's bank details, select the exact bank entry and verify it before retrying.",
+      422,
+      { code: "MONNIFY_BANK_CODE_REJECTED", details: { attemptedCodes: orderedCandidates.map((bank) => String(bank.code)) } },
+    );
+  }
+  if (failures.length) throw failures[0];
+  throw new AppError("Monnify could not verify this beneficiary against its current bank directory.", 422, { code: "MONNIFY_BANK_VALIDATION_FAILED" });
+};
+
 const employeeDisplayName = (employee) => [employee?.firstName, employee?.middleName, employee?.lastName]
   .map((value) => String(value || "").trim()).filter(Boolean).join(" ") || employee?.employeeNumber || "Employee";
 
@@ -595,53 +679,27 @@ async function buildPayrollPreview(companyId, periodId) {
     if (!String(bankAccount.accountName || "").trim()) return { ...result, message: "The saved bank account name is missing." };
     if (!Number.isFinite(amount) || amount <= 0) return { ...result, message: "The payroll register contains an invalid or non-positive net salary." };
 
-    const selectedMonnifyCode = String(bankAccount.monnifyBankCode || "").trim();
-    let bank = null;
-    let bankCodeRecovered = false;
-    if (selectedMonnifyCode) {
-      bank = banks.find((candidate) => candidate.code === selectedMonnifyCode) || null;
-      if (!bank) {
-        // A legacy import may have stored a NIP or another provider's code in the
-        // Monnify field. Recover only by a unique exact bank-name match against
-        // Monnify's own live directory; never convert or submit the foreign code.
-        const wantedBank = bankMatchKey(bankAccount.bankName);
-        const matchingBanks = banks.filter((candidate) => bankMatchKey(candidate.name) === wantedBank);
-        if (matchingBanks.length !== 1) return { ...result, message: `The saved Monnify code “${selectedMonnifyCode}” is not in Monnify's directory and the bank name cannot be mapped uniquely. Edit this employee's bank account and select the bank from Monnify's directory.`, validationCode: "MONNIFY_BANK_CODE_NOT_IN_DIRECTORY" };
-        bank = matchingBanks[0];
-        bankCodeRecovered = true;
-      }
-    } else {
-      // Backward compatibility for older records created before provider-specific codes were stored.
-      const wantedBank = bankMatchKey(bankAccount.bankName);
-      const matchingBanks = banks.filter((candidate) => bankMatchKey(candidate.name) === wantedBank);
-      if (matchingBanks.length !== 1) {
-        return { ...result, message: matchingBanks.length ? "The saved bank name matches more than one Monnify bank record. Select the precise bank from Monnify's directory." : `The saved bank name “${bankAccount.bankName}” could not be matched to Monnify's current bank directory. Edit the employee account and select its Monnify bank code.`, validationCode: "MONNIFY_BANK_NOT_MAPPED" };
-      }
-      bank = matchingBanks[0];
-      bankCodeRecovered = true;
-    }
-
     try {
-      const response = await monnifyEndpoints.validateAccount(connection, accountNumber, bank.code);
-      const verifiedName = String(response?.accountName ?? response?.account_name ?? response?.name ?? "").trim();
-      const verifiedNumber = String(response?.accountNumber ?? response?.account_number ?? accountNumber).trim();
-      const verifiedBankCode = String(response?.bankCode ?? response?.bank_code ?? bank.code).trim();
-      if (verifiedName.length < 2 || verifiedNumber !== accountNumber || verifiedBankCode !== bank.code) {
-        return { ...result, message: "Monnify did not return a complete matching beneficiary record for the selected account number and bank. Retry validation or contact Monnify support.", validationCode: "MONNIFY_BENEFICIARY_RESPONSE_MISMATCH" };
-      }
-      if (!accountNamesCompatible(bankAccount.accountName, verifiedName)) {
-        return { ...result, message: `The saved account name does not sufficiently match Monnify's verified name (${verifiedName}). Confirm the employee's bank details.`, validationCode: "MONNIFY_ACCOUNT_NAME_MISMATCH" };
-      }
+      const verified = await verifyMonnifyBeneficiaryBank({
+        connection,
+        banks,
+        bankName: bankAccount.bankName,
+        suppliedBankCode: bankAccount.monnifyBankCode,
+        accountNumber,
+        savedAccountName: bankAccount.accountName,
+      });
       return {
         ...result,
-        bankName: bank.name,
-        bankCode: bank.code,
-        accountName: verifiedName,
+        bankName: verified.bank.name,
+        bankCode: String(verified.bank.code),
+        accountName: verified.verifiedName,
         accountNumber,
         bankAccountId: bankAccount.id,
-        bankCodeRecovered,
+        bankCodeRecovered: verified.bankCodeRecovered,
         status: "VALID",
-        message: bankCodeRecovered ? `Beneficiary verified. EMS matched the bank name to Monnify's directory code ${bank.code}; the provider-specific code will be corrected when the batch is submitted.` : "Beneficiary account verified by Monnify.",
+        message: verified.bankCodeRecovered
+          ? `Beneficiary verified. EMS recovered the correct Monnify directory code ${verified.bank.code} from the employee's saved bank name.`
+          : "Beneficiary account and bank code verified by Monnify.",
       };
     } catch (error) {
       const code = providerErrorCode(error);
@@ -1481,14 +1539,16 @@ export async function submitSinglePayrollTransfer(companyId, periodId, disbursem
     throw new AppError("The available Monnify disbursement balance is lower than this employee's salary. Refresh the wallet balance before submitting an individual transfer.", 409, { code: "MONNIFY_SINGLE_INSUFFICIENT_BALANCE", details: { availableBalance: Number.isFinite(availableBalance) ? availableBalance : null, requiredAmount: Number(row.amount) } });
   }
   const banks = normalizeMonnifyBanks(banksPayload);
-  const bank = resolveBatchBank({ bankName: account.bankName, bankCode: account.monnifyBankCode, employeeName: employeeDisplayName(row.employee) }, banks, 0);
-  const verified = await monnifyEndpoints.validateAccount(connection, account.accountNumber, bank.code);
-  const verifiedName = String(verified?.accountName ?? verified?.account_name ?? verified?.name ?? "").trim();
-  const verifiedNumber = String(verified?.accountNumber ?? verified?.account_number ?? account.accountNumber).trim();
-  const verifiedCode = String(verified?.bankCode ?? verified?.bank_code ?? bank.code).trim();
-  if (verifiedName.length < 2 || verifiedNumber !== account.accountNumber || verifiedCode !== bank.code || !accountNamesCompatible(account.accountName, verifiedName)) {
-    throw new AppError("The employee's saved bank details do not match Monnify's current Name Enquiry result. Update and verify the bank account before retrying.", 422, { code: "MONNIFY_SINGLE_BENEFICIARY_MISMATCH" });
-  }
+  const bankVerification = await verifyMonnifyBeneficiaryBank({
+    connection,
+    banks,
+    bankName: account.bankName,
+    suppliedBankCode: account.monnifyBankCode,
+    accountNumber: account.accountNumber,
+    savedAccountName: account.accountName,
+  });
+  const bank = bankVerification.bank;
+  const verifiedName = bankVerification.verifiedName;
   if (String(account.monnifyBankCode || "") !== bank.code) {
     await prisma.employeeBankAccount.updateMany({ where: { id: account.id }, data: { monnifyBankCode: bank.code, monnifyVerifiedAt: new Date(), accountName: verifiedName } });
   }

@@ -135,7 +135,7 @@ describe("employee bank-account updates", () => {
             data: { accountType: "SAVINGS" },
         });
 
-        expect(mocks.resolveMonnifyAccount).toHaveBeenCalledWith("company-1", "8103490626", "50515");
+        expect(mocks.resolveMonnifyAccount).toHaveBeenCalledWith("company-1", "8103490626", "50515", "Moniepoint MFB");
         expect(mocks.updateBankAccount).toHaveBeenCalledWith(
             "bank-1",
             "employee-1",
@@ -163,7 +163,7 @@ describe("employee bank-account updates", () => {
             },
         });
 
-        expect(mocks.resolveMonnifyAccount).toHaveBeenCalledWith("company-1", "8103490626", "50516");
+        expect(mocks.resolveMonnifyAccount).toHaveBeenCalledWith("company-1", "8103490626", "50516", "Moniepoint MFB");
         expect(mocks.updateBankAccount).toHaveBeenCalledWith(
             "bank-1",
             "employee-1",

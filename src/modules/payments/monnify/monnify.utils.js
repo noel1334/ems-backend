@@ -1,10 +1,27 @@
-export const canonicalMonnifyBankName = (value) => String(value || "")
-  .normalize("NFKD")
-  .replace(/[\u0300-\u036f]/g, "")
-  .toLowerCase()
-  .replace(/\b(limited|ltd|plc|bank|microfinance|mfb|digital|services|service|of nigeria|nigeria)\b/g, " ")
-  .replace(/[^a-z0-9]/g, "")
-  .trim();
+export const canonicalMonnifyBankName = (value) => {
+  const raw = String(value || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/&/g, " and ");
+
+  // Monnify's published directory contains both "OPAY 3" and
+  // "PAYCOM (OPAY)". Treat their labels as the same institution family for
+  // matching, but retain every provider code so the live Name Enquiry can
+  // identify which exact directory entry works for the beneficiary.
+  if (/\bopay\b|\bpaycom\b/.test(raw)) return "opay";
+
+  return raw
+    .replace(/\b(limited|ltd|plc|bank|microfinance|mfb|digital|services|service|of nigeria|nigeria)\b/g, " ")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+};
+
+export const findMonnifyBanksByName = (banks, bankName, normalizeName = canonicalMonnifyBankName) => {
+  const wanted = normalizeName(bankName);
+  if (!wanted || !Array.isArray(banks)) return [];
+  return banks.filter((bank) => normalizeName(bank?.name) === wanted);
+};
 
 export const normalizeMonnifyBanks = (payload) => {
   const rows = Array.isArray(payload)
