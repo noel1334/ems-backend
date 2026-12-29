@@ -4,6 +4,7 @@ import {
   monnifyFailureMessage,
   normalizeMonnifyBanks,
   findMonnifyBanksByName,
+  findMonnifyBulkBanksByName,
 } from "../../src/modules/payments/monnify/monnify.utils.js";
 
 describe("Monnify beneficiary safeguards", () => {
@@ -25,6 +26,7 @@ describe("Monnify beneficiary safeguards", () => {
     expect(canonicalMonnifyBankName("OPAY 3")).toBe("opay");
     expect(canonicalMonnifyBankName("PAYCOM (OPAY)")).toBe("opay");
     expect(findMonnifyBanksByName(banks, "OPay")).toEqual(banks);
+    expect(findMonnifyBulkBanksByName(banks, "OPay")).toEqual([{ name: "PAYCOM (OPAY)", code: "305" }]);
     expect(banks.map((bank) => bank.code)).toEqual(["999992", "305"]);
   });
 
@@ -37,6 +39,18 @@ describe("Monnify beneficiary safeguards", () => {
     };
 
     expect(findMonnifyBanksByName(banks, "GTBank", normalizeWithAliases)).toEqual(banks);
+  });
+
+  it("prefers OPay’s 3-digit bulk alias while preserving longer codes for single and other-bank transfers", () => {
+    const banks = normalizeMonnifyBanks([
+      { name: "OPAY 3", code: "999992" },
+      { name: "PAYCOM (OPAY)", code: "305" },
+      { name: "Moniepoint MFB", code: "50515" },
+    ]);
+
+    expect(findMonnifyBanksByName(banks, "OPay").map((bank) => bank.code)).toEqual(["999992", "305"]);
+    expect(findMonnifyBulkBanksByName(banks, "OPay").map((bank) => bank.code)).toEqual(["305"]);
+    expect(findMonnifyBulkBanksByName(banks, "Moniepoint MFB")).toEqual([{ name: "Moniepoint MFB", code: "50515" }]);
   });
 
   it("does not match an OPay code to an unrelated institution", () => {

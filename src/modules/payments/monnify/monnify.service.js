@@ -4,7 +4,7 @@ import prisma from "../../../config/database.js";
 import AppError from "../../../common/errors/AppError.js";
 import { encryptMonnifySecret, decryptMonnifySecret } from "./monnify.crypto.js";
 import { monnifyEndpoints } from "./monnify.client.js";
-import { canonicalMonnifyBankName, findMonnifyBanksByName, normalizeMonnifyBanks } from "./monnify.utils.js";
+import { canonicalMonnifyBankName, findMonnifyBanksByName, findMonnifyBulkBanksByName, normalizeMonnifyBanks } from "./monnify.utils.js";
 import { creditWalletInTransaction } from "../../wallet/wallet.service.js";
 import { claimPayrollFundingRoute } from "../../payroll/payroll.funding-route.service.js";
 import {
@@ -363,6 +363,7 @@ export async function submitBatch(companyId, payrollPeriodId, userId, input) {
         suppliedBankCode: transaction.bankCode,
         accountNumber: transaction.accountNumber,
         savedAccountName: transaction.savedAccountName,
+        bulkTransfer: true,
       });
       return {
         ...transaction,
@@ -484,7 +485,7 @@ const bankMatchKey = (value) => {
  * contains multiple aliases (notably OPay), Name Enquiry is tried against each
  * provider-issued code and EMS accepts only an unambiguous successful match.
  */
-const verifyMonnifyBeneficiaryBank = async ({ connection, banks, bankName, suppliedBankCode, accountNumber, savedAccountName }) => {
+const verifyMonnifyBeneficiaryBank = async ({ connection, banks, bankName, suppliedBankCode, accountNumber, savedAccountName, bulkTransfer = false }) => {
   const suppliedCode = String(suppliedBankCode || "").trim();
   const normalizedBankName = String(bankName || "").trim();
   if (!normalizedBankName) {
@@ -501,7 +502,9 @@ const verifyMonnifyBeneficiaryBank = async ({ connection, banks, bankName, suppl
       { code: "MONNIFY_ACCOUNT_NAME_MISSING" },
     );
   }
-  const matchingBanks = findMonnifyBanksByName(banks, normalizedBankName, bankMatchKey)
+  const matchingBanks = (bulkTransfer
+    ? findMonnifyBulkBanksByName(banks, normalizedBankName, bankMatchKey)
+    : findMonnifyBanksByName(banks, normalizedBankName, bankMatchKey))
     .filter((bank) => bank && String(bank.code || "").trim());
   const savedCodeBank = suppliedCode
     ? banks.find((bank) => String(bank.code || "").trim() === suppliedCode) || null
@@ -509,6 +512,14 @@ const verifyMonnifyBeneficiaryBank = async ({ connection, banks, bankName, suppl
 
   const candidates = matchingBanks;
   if (!candidates.length) {
+    const institutionMatches = findMonnifyBanksByName(banks, normalizedBankName, bankMatchKey);
+    if (bulkTransfer && institutionMatches.length) {
+      throw new AppError(
+        `Monnify's current directory has no 3-digit bank code for ${normalizedBankName}, which its documented bulk-transfer format requires. This employee must use the verified single-transfer route or Monnify must confirm the supported bulk code.`,
+        422,
+        { code: "MONNIFY_BULK_BANK_CODE_UNSUPPORTED", details: { bankCodes: institutionMatches.map((bank) => String(bank.code)) } },
+      );
+    }
     if (savedCodeBank && String(bankName || "").trim()) {
       throw new AppError(
         `The saved Monnify code ${suppliedCode} belongs to ${savedCodeBank.name}, not the employee's saved bank ${String(bankName).trim()}. Select the employee's bank from Monnify's directory and verify it before retrying.`,
@@ -687,6 +698,7 @@ async function buildPayrollPreview(companyId, periodId) {
         suppliedBankCode: bankAccount.monnifyBankCode,
         accountNumber,
         savedAccountName: bankAccount.accountName,
+        bulkTransfer: true,
       });
       return {
         ...result,

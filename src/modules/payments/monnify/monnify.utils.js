@@ -55,3 +55,18 @@ export const monnifyFailureMessage = (responseCode, responseMessage) => {
   }
   return providerMessage || `Monnify rejected the request${code ? ` (${code})` : ""}.`;
 };
+
+/**
+ * Monnify's published bulk-transfer field reference describes a 3-digit
+ * destinationBankCode. OPay currently has two directory aliases: OPAY 3
+ * (999992) and PAYCOM (OPAY) (305). When both are present, prefer the
+ * 3-digit PAYCOM entry for bulk payroll because the longer alias can pass
+ * Name Enquiry but be rejected by the bulk processor. For every other bank,
+ * retain the directory's exact code so we do not break banks whose Monnify
+ * codes are longer than three digits (for example, Moniepoint MFB).
+ */
+export const findMonnifyBulkBanksByName = (banks, bankName, normalizeName = canonicalMonnifyBankName) => {
+  const matches = findMonnifyBanksByName(banks, bankName, normalizeName);
+  const threeDigitMatches = matches.filter((bank) => /^\d{3}$/.test(String(bank?.code || '').trim()));
+  return matches.length > 1 && threeDigitMatches.length ? threeDigitMatches : matches;
+};
