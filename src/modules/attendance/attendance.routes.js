@@ -28,6 +28,8 @@ import {
 } from "./attendance.validation.js";
 
 import authMiddleware from "../../middleware/auth.middleware.js";
+import { requireSuperAdmin } from "../../middleware/super-admin.middleware.js";
+import { getBulkAttendanceContext, saveBulkAttendance } from "./attendance.bulk.controller.js";
 import permissionMiddleware from "../../middleware/permission.middleware.js";
 
 import { validate } from "../../common/validators/zod.js";
@@ -35,6 +37,11 @@ import { validate } from "../../common/validators/zod.js";
 const router = Router();
 
 router.use(authMiddleware);
+
+// Platform-only monthly attendance test workflow. This is deliberately not
+// permission-grantable to company roles.
+router.get("/bulk-monthly/context", requireSuperAdmin, getBulkAttendanceContext);
+router.post("/bulk-monthly", requireSuperAdmin, saveBulkAttendance);
 
 /*
 |--------------------------------------------------------------------------
