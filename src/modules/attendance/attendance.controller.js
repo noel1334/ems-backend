@@ -176,7 +176,9 @@ export const listAttendanceEventsController =
         }
 
         const result = await listAttendanceEvents({
-            companyId: req.user.companyId,
+            // Platform Super Admin has no tenant companyId. The permission
+            // middleware has already verified the SYSTEM SUPER_ADMIN role.
+            companyId: req.permission?.grantedBy === "SUPER_ADMIN" ? undefined : req.user.companyId,
             ...parsed.data,
         });
 
@@ -203,8 +205,8 @@ export const listAttendanceController =
     asyncHandler(async (req, res) => {
         const result =
             await listAttendance({
-                companyId:
-                    req.user.companyId,
+                // Only a verified platform Super Admin may read across companies.
+                companyId: req.permission?.grantedBy === "SUPER_ADMIN" ? undefined : req.user.companyId,
 
                 ...req.query,
 
@@ -372,7 +374,11 @@ export const attendanceReportController =
 
 export const listAttendanceEmployeeOptionsController = asyncHandler(async (req, res) => {
     const data = await listAttendanceEmployeeOptions({
-        companyId: req.user.companyId, page: req.query.page, limit: req.query.limit,
+        // Platform Super Admin has no companyId; permission middleware
+        // grants this global directory read only to the verified system role.
+        companyId: req.permission?.grantedBy === "SUPER_ADMIN" ? undefined : req.user.companyId,
+        page: req.query.page,
+        limit: req.query.limit,
     });
     return res.json({ success: true, data });
 });
