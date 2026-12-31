@@ -195,3 +195,13 @@ export const attendanceReportSchema = z.object({
         ])
         .optional(),
 });
+export const bulkAttendanceApprovalSchema = z.object({
+    ids: z.array(uuidSchema).min(1).max(100),
+    approved: z.boolean(),
+    notes: z.string().trim().max(1000).optional(),
+});
+
+export const bulkAttendanceClearSchema = z.object({
+    ids: z.array(uuidSchema).min(1).max(100),
+    reason: z.string().trim().min(3).max(1000),
+});

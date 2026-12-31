@@ -13,6 +13,8 @@ import {
     getEmployeeAttendanceController,
     correctAttendanceController,
     approveAttendanceController,
+    bulkAttendanceApprovalController,
+    bulkClearAttendanceController,
     generateAttendanceController,
     attendanceReportController,
     listAttendanceEmployeeOptionsController,
@@ -25,6 +27,8 @@ import {
     breakEndSchema,
     correctionSchema,
     approvalSchema,
+    bulkAttendanceApprovalSchema,
+    bulkAttendanceClearSchema,
 } from "./attendance.validation.js";
 
 import authMiddleware from "../../middleware/auth.middleware.js";
@@ -211,6 +215,21 @@ router.patch(
         "APPROVE",
     ),
     approveAttendanceController,
+);
+
+// Batch operations are capped at 100 records per request and remain tenant-scoped.
+router.post(
+    "/batch/approval",
+    validate(bulkAttendanceApprovalSchema),
+    permissionMiddleware("attendance", "attendance", "APPROVE"),
+    bulkAttendanceApprovalController,
+);
+
+router.post(
+    "/batch/clear",
+    validate(bulkAttendanceClearSchema),
+    permissionMiddleware("attendance", "attendance", "UPDATE"),
+    bulkClearAttendanceController,
 );
 
 export default router;

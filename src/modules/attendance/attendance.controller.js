@@ -13,6 +13,8 @@ import {
     listAttendanceEvents,
     correctAttendance,
     approveAttendance,
+    bulkUpdateAttendanceApproval,
+    bulkClearAttendance,
     generateEmployeeAttendance,
     getAttendanceReport,
     listAttendanceEmployeeOptions,
@@ -379,4 +381,24 @@ export const listAttendanceEmployeeOptionsController = asyncHandler(async (req, 
         limit: req.query.limit,
     });
     return res.json({ success: true, data });
+});
+
+export const bulkAttendanceApprovalController = asyncHandler(async (req, res) => {
+    const result = await bulkUpdateAttendanceApproval({
+        companyId: req.permission?.grantedBy === "SUPER_ADMIN" ? undefined : req.user.companyId,
+        ids: req.body.ids,
+        approved: req.body.approved,
+        notes: req.body.notes,
+    });
+    return res.status(200).json({ success: true, data: result });
+});
+
+export const bulkClearAttendanceController = asyncHandler(async (req, res) => {
+    const result = await bulkClearAttendance({
+        companyId: req.permission?.grantedBy === "SUPER_ADMIN" ? undefined : req.user.companyId,
+        ids: req.body.ids,
+        reason: req.body.reason,
+        userId: req.user.userId,
+    });
+    return res.status(200).json({ success: true, data: result });
 });

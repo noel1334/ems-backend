@@ -1303,6 +1303,58 @@ export const approveAttendance = async ({
     );
 };
 
+export const bulkUpdateAttendanceApproval = async ({ companyId, ids, approved, notes }) => {
+    const results = [];
+    for (const id of ids) {
+        try {
+            const attendance = await approveAttendance({ companyId, id, approved, notes });
+            results.push({ id, success: true, approvalStatus: attendance.approvalStatus });
+        } catch (error) {
+            results.push({ id, success: false, message: error?.message || "Attendance update failed" });
+        }
+    }
+    return {
+        requested: ids.length,
+        succeeded: results.filter((item) => item.success).length,
+        failed: results.filter((item) => !item.success),
+    };
+};
+
+export const bulkClearAttendance = async ({ companyId, ids, reason, userId }) => {
+    const results = [];
+    for (const id of ids) {
+        try {
+            const attendance = await findAttendanceById(id, companyId);
+            if (!attendance) throw new AppError("Attendance record not found", 404);
+            // Clearing preserves the attendance row and audit trail. It removes both clock times,
+            // records ABSENT, unlocks approved rows, and sends the result back for approval.
+            if (attendance.isLocked) {
+                await updateAttendance(id, { isLocked: false, approvalStatus: "REJECTED" });
+            }
+            await correctAttendance({
+                companyId,
+                id,
+                userId,
+                data: {
+                    checkInAt: null,
+                    checkOutAt: null,
+                    status: "ABSENT",
+                    reason,
+                    notes: "Attendance clock times cleared in a batch action.",
+                },
+            });
+            results.push({ id, success: true, status: "ABSENT", approvalStatus: "PENDING" });
+        } catch (error) {
+            results.push({ id, success: false, message: error?.message || "Attendance clear failed" });
+        }
+    }
+    return {
+        requested: ids.length,
+        succeeded: results.filter((item) => item.success).length,
+        failed: results.filter((item) => !item.success),
+    };
+};
+
 export const generateEmployeeAttendance = async ({
     companyId,
     employeeId,
