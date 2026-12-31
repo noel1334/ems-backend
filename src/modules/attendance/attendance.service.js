@@ -1290,25 +1290,15 @@ export const approveAttendance = async ({
         );
     }
 
-    if (attendance.isLocked) {
-        throw new AppError(
-            "Attendance record is already locked",
-            409,
-        );
-    }
-
+    // Approval locks the record. Deapproval explicitly unlocks it so an
+    // authorized administrator can correct it, clear its clock times, or mark
+    // it absent. Repeating the same decision is safe and idempotent.
     return updateAttendance(
         id,
         {
-            approvalStatus: approved
-                ? "APPROVED"
-                : "REJECTED",
-
-            isLocked: approved,
-
-            notes:
-                notes ??
-                attendance.notes,
+            approvalStatus: approved ? "APPROVED" : "REJECTED",
+            isLocked: Boolean(approved),
+            notes: notes ?? attendance.notes,
         },
     );
 };

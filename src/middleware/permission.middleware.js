@@ -32,6 +32,10 @@ const hasExactPermission = ({ user, isSuperAdmin }, moduleName, resource, action
   });
 };
 
+const companyAdminAttendanceApproval = ({ user }, moduleName, resource, action) =>
+  Boolean(user.companyId) && moduleName === "attendance" && resource === "attendance" && action === "APPROVE" &&
+  user.roles.some(({ role }) => role.name === "COMPANY_ADMIN" && role.scope === "COMPANY" && role.companyId === user.companyId);
+
 const payrollAdminDelete = ({ user }, moduleName, resource, action) =>
   Boolean(user.companyId) && moduleName === "payroll" && resource === "runs" && action === "DELETE" &&
   user.roles.some(({ role }) => ["COMPANY_ADMIN", "FINANCE_ADMIN"].includes(role.name) && role.scope === "COMPANY" && role.companyId === user.companyId);
@@ -39,7 +43,7 @@ const payrollAdminDelete = ({ user }, moduleName, resource, action) =>
 export const requirePermission = (moduleName, resource, action) => async (req, res, next) => {
   try {
     const context = await loadAccessContext(req);
-    if (!hasExactPermission(context, moduleName, resource, action) && !payrollAdminDelete(context, moduleName, resource, action)) {
+    if (!hasExactPermission(context, moduleName, resource, action) && !payrollAdminDelete(context, moduleName, resource, action) && !companyAdminAttendanceApproval(context, moduleName, resource, action)) {
       throw new AppError(`Permission denied: ${moduleName}.${resource}.${action}`, 403, "PERMISSION_DENIED");
     }
     req.permission = { module: moduleName, resource, action, grantedBy: context.isSuperAdmin ? "SUPER_ADMIN" : "ROLE" };

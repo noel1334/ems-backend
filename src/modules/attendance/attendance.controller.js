@@ -269,8 +269,7 @@ export const correctAttendanceController =
     asyncHandler(async (req, res) => {
         const result =
             await correctAttendance({
-                companyId:
-                    req.user.companyId,
+                companyId: req.permission?.grantedBy === "SUPER_ADMIN" ? undefined : req.user.companyId,
 
                 id: req.params.id,
 
@@ -292,8 +291,7 @@ export const approveAttendanceController =
     asyncHandler(async (req, res) => {
         const result =
             await approveAttendance({
-                companyId:
-                    req.user.companyId,
+                companyId: req.permission?.grantedBy === "SUPER_ADMIN" ? undefined : req.user.companyId,
 
                 id: req.params.id,
 
