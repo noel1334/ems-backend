@@ -1,6 +1,7 @@
 import asyncHandler from "../../common/utils/asyncHandler.js";
 import prisma from "../../config/database.js";
 import AppError from "../../common/errors/AppError.js";
+import { normalizeAttendanceClockWindows } from "./attendance.service.js";
 
 const parseMonth = (value) => {
   if (!/^\d{4}-\d{2}$/.test(String(value || ""))) throw new AppError("Select a valid month", 400, "INVALID_MONTH");
@@ -52,7 +53,8 @@ export const saveBulkAttendance = asyncHandler(async (req, res) => {
       if (holiday) { skipped++; continue; }
       const existing = await tx.attendance.findUnique({ where: { employeeId_attendanceDate: { employeeId: entry.employeeId, attendanceDate: date } } });
       if (existing?.isLocked || existing?.approvalStatus === "APPROVED" || ["ON_LEAVE", "HOLIDAY", "REST_DAY"].includes(existing?.status)) { skipped++; continue; }
-      const data = { status, approvalStatus: "APPROVED", checkInAt: status === "PRESENT" ? existing?.checkInAt ?? date : null, checkOutAt: status === "PRESENT" ? existing?.checkOutAt ?? null : null, notes: `Super Admin monthly bulk attendance (${month})` };
+      const windows = normalizeAttendanceClockWindows(entry.windows || {}, date);
+      const data = { status, approvalStatus: "APPROVED", checkInAt: status === "PRESENT" ? existing?.checkInAt ?? date : null, checkOutAt: status === "PRESENT" ? existing?.checkOutAt ?? null : null, notes: `Super Admin monthly bulk attendance (${month})`, ...windows };
       if (existing) { await tx.attendance.update({ where: { id: existing.id }, data }); updated++; }
       else { await tx.attendance.create({ data: { companyId: String(companyId), employeeId: entry.employeeId, attendanceDate: date, approvalStatus: "APPROVED", ...data } }); created++; }
     }

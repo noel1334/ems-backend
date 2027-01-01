@@ -15,6 +15,10 @@ import {
     approveAttendance,
     bulkUpdateAttendanceApproval,
     bulkClearAttendance,
+    createAttendanceRecord,
+    updateAttendanceClockWindows,
+    bulkUpdateAttendanceClockWindows,
+    bulkDeleteAttendance,
     generateEmployeeAttendance,
     getAttendanceReport,
     listAttendanceEmployeeOptions,
@@ -401,4 +405,26 @@ export const bulkClearAttendanceController = asyncHandler(async (req, res) => {
         userId: req.user.userId,
     });
     return res.status(200).json({ success: true, data: result });
+});
+
+export const createAttendanceRecordController = asyncHandler(async (req, res) => {
+    const companyId = req.permission?.grantedBy === "SUPER_ADMIN" ? req.body.companyId : req.user.companyId;
+    if (!companyId) throw new AppError("Select a company for this attendance record", 400, "COMPANY_REQUIRED");
+    const result = await createAttendanceRecord({ companyId, employeeId: req.body.employeeId, attendanceDate: req.body.attendanceDate, status: req.body.status, windows: req.body.windows, actorUserId: req.user.userId });
+    return res.status(201).json({ success: true, message: "Attendance record created", data: result });
+});
+
+export const updateAttendanceClockWindowsController = asyncHandler(async (req, res) => {
+    const result = await updateAttendanceClockWindows({ companyId: req.permission?.grantedBy === "SUPER_ADMIN" ? undefined : req.user.companyId, id: req.params.id, windows: req.body.windows, actorUserId: req.user.userId });
+    return res.json({ success: true, message: "Attendance clocking windows updated", data: result });
+});
+
+export const bulkAttendanceClockWindowsController = asyncHandler(async (req, res) => {
+    const result = await bulkUpdateAttendanceClockWindows({ companyId: req.permission?.grantedBy === "SUPER_ADMIN" ? undefined : req.user.companyId, items: req.body.items, actorUserId: req.user.userId });
+    return res.json({ success: true, message: "Attendance clocking windows updated", data: result });
+});
+
+export const bulkDeleteAttendanceController = asyncHandler(async (req, res) => {
+    const result = await bulkDeleteAttendance({ ids: req.body.ids, reason: req.body.reason, actorUserId: req.user.userId, ipAddress: req.ip, userAgent: req.get("user-agent") });
+    return res.json({ success: true, message: "Selected attendance records deleted", data: result });
 });

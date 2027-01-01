@@ -13,6 +13,7 @@ import {
 
 import prisma from "../../config/database.js";
 import AppError from "../../common/errors/AppError.js";
+import { writeAudit } from "../../common/utils/audit.js";
 
 import {
     findEmployeeById,
@@ -29,6 +30,37 @@ import {
     findAttendanceRange,
     listAttendanceEvents as listAttendanceEventsRepository,
 } from "./attendance.repository.js";
+
+export const normalizeAttendanceClockWindows = (input = {}, attendanceDate) => {
+    const date = new Date(attendanceDate);
+    if (Number.isNaN(date.getTime())) throw new AppError("A valid attendance date is required", 400, "INVALID_ATTENDANCE_DATE");
+    const result = {};
+    for (const [startKey, endKey] of [["checkInWindowStartAt", "checkInWindowEndAt"], ["checkOutWindowStartAt", "checkOutWindowEndAt"]]) {
+        const startRaw = input[startKey] ?? null;
+        const endRaw = input[endKey] ?? null;
+        if ((startRaw && !endRaw) || (!startRaw && endRaw)) throw new AppError("Set both the start and end of each clocking window, or leave both empty", 400, "INCOMPLETE_CLOCK_WINDOW");
+        const start = startRaw ? new Date(startRaw) : null;
+        const end = endRaw ? new Date(endRaw) : null;
+        if ((start && Number.isNaN(start.getTime())) || (end && Number.isNaN(end.getTime()))) throw new AppError("Clocking window contains an invalid date/time", 400, "INVALID_CLOCK_WINDOW");
+        if (start && end) {
+            if (end <= start) throw new AppError("Clocking window end must be later than its start", 400, "INVALID_CLOCK_WINDOW_RANGE");
+        }
+        result[startKey] = start;
+        result[endKey] = end;
+    }
+    return result;
+};
+
+const assertWithinClockWindow = (attendance, kind, occurredAt) => {
+    const start = attendance?.[`${kind}WindowStartAt`];
+    const end = attendance?.[`${kind}WindowEndAt`];
+    if (!start && !end) return;
+    if (!start || !end) throw new AppError(`The ${kind === "checkIn" ? "clock-in" : "clock-out"} window is not configured correctly`, 409, "CLOCK_WINDOW_MISCONFIGURED");
+    if (occurredAt < start || occurredAt > end) {
+        const label = kind === "checkIn" ? "Clock-in" : "Clock-out";
+        throw new AppError(`${label} is outside the allowed time window configured for this attendance record`, 403, "OUTSIDE_CLOCK_WINDOW");
+    }
+};
 
 const DEFAULT_GRACE_MINUTES = 0;
 
@@ -625,6 +657,8 @@ export const checkIn = async ({
             );
         }
 
+        assertWithinClockWindow(attendance, "checkIn", occurredAt);
+
         const scheduledStartAt =
             shiftWindow?.scheduledStartAt ?? null;
 
@@ -755,6 +789,8 @@ export const checkOut = async ({
                 409,
             );
         }
+
+        assertWithinClockWindow(attendance, "checkOut", occurredAt);
 
         if (!attendance.checkInAt) {
             throw new AppError(
@@ -1355,6 +1391,62 @@ export const bulkClearAttendance = async ({ companyId, ids, reason, userId }) =>
     };
 };
 
+export const createAttendanceRecord = async ({ companyId, employeeId, attendanceDate, status = "INCOMPLETE", windows = {}, actorUserId }) => {
+    const date = startOfDay(new Date(attendanceDate));
+    if (Number.isNaN(date.getTime())) throw new AppError("A valid attendance date is required", 400, "INVALID_ATTENDANCE_DATE");
+    const employee = await findEmployeeById(employeeId, companyId);
+    if (!employee) throw new AppError("Employee not found in the selected company", 404, "EMPLOYEE_NOT_FOUND");
+    const existing = await findAttendanceByEmployeeAndDate(employeeId, date);
+    if (existing) throw new AppError("An attendance record already exists for this employee and date", 409, "ATTENDANCE_ALREADY_EXISTS");
+    const clockWindows = normalizeAttendanceClockWindows(windows, date);
+    const created = await createAttendance({ companyId, employeeId, attendanceDate: date, status, approvalStatus: "PENDING", ...clockWindows });
+    await writeAudit(prisma, { companyId, actorUserId, action: "CREATE", module: "attendance", resource: "attendance", resourceId: created.id, metadata: { employeeId, attendanceDate: date.toISOString(), status, clockWindowsConfigured: Boolean(clockWindows.checkInWindowStartAt || clockWindows.checkOutWindowStartAt) } });
+    return created;
+};
+
+export const updateAttendanceClockWindows = async ({ companyId, id, windows, actorUserId }) => {
+    const attendance = await findAttendanceById(id, companyId);
+    if (!attendance) throw new AppError("Attendance record not found", 404, "ATTENDANCE_NOT_FOUND");
+    if (attendance.isLocked) throw new AppError("Deapprove this attendance record before changing its clocking windows", 409, "ATTENDANCE_LOCKED");
+    const clockWindows = normalizeAttendanceClockWindows(windows, attendance.attendanceDate);
+    const updated = await updateAttendance(id, clockWindows);
+    const auditWindows = Object.fromEntries(Object.entries(clockWindows).map(([key, value]) => [key, value ? value.toISOString() : null]));
+    await writeAudit(prisma, { companyId: attendance.companyId, actorUserId, action: "UPDATE", module: "attendance", resource: "attendance_clock_windows", resourceId: id, metadata: { clockWindows: auditWindows } });
+    return updated;
+};
+
+export const bulkUpdateAttendanceClockWindows = async ({ companyId, items, actorUserId }) => prisma.$transaction(async (tx) => {
+    const ids = items.map((item) => item.id);
+    const records = await tx.attendance.findMany({ where: { id: { in: ids }, ...(companyId ? { companyId } : {}) }, select: { id: true, companyId: true, attendanceDate: true, isLocked: true } });
+    if (records.length !== ids.length) throw new AppError("One or more attendance records were not found", 404, "ATTENDANCE_NOT_FOUND");
+    if (records.some((record) => record.isLocked)) throw new AppError("Deapprove locked records before changing their clocking windows", 409, "ATTENDANCE_LOCKED");
+    const byId = new Map(records.map((record) => [record.id, record]));
+    for (const item of items) {
+        const record = byId.get(item.id);
+        const clockWindows = normalizeAttendanceClockWindows(item.windows, record.attendanceDate);
+        await tx.attendance.update({ where: { id: item.id }, data: clockWindows });
+    }
+    const companies = [...new Set(records.map((record) => record.companyId))];
+    for (const targetCompanyId of companies) {
+        const companyRecordIds = records.filter((record) => record.companyId === targetCompanyId).map((record) => record.id);
+        await writeAudit(tx, { companyId: targetCompanyId, actorUserId, action: "UPDATE", module: "attendance", resource: "attendance_clock_windows_batch", metadata: { attendanceIds: companyRecordIds, count: companyRecordIds.length } });
+    }
+    return { updated: records.length };
+});
+
+export const bulkDeleteAttendance = async ({ ids, reason, actorUserId, ipAddress, userAgent }) => prisma.$transaction(async (tx) => {
+    const uniqueIds = [...new Set(ids)];
+    const records = await tx.attendance.findMany({ where: { id: { in: uniqueIds } }, select: { id: true, companyId: true, employeeId: true, attendanceDate: true, status: true, approvalStatus: true } });
+    if (records.length !== uniqueIds.length) throw new AppError("One or more selected attendance records were not found; nothing was deleted", 404, "ATTENDANCE_NOT_FOUND");
+    await tx.attendance.deleteMany({ where: { id: { in: uniqueIds } } });
+    const companyIds = [...new Set(records.map((record) => record.companyId))];
+    for (const targetCompanyId of companyIds) {
+        const companyRecords = records.filter((record) => record.companyId === targetCompanyId);
+        await writeAudit(tx, { companyId: targetCompanyId, actorUserId, action: "DELETE", module: "attendance", resource: "attendance_batch", ipAddress, userAgent, metadata: { count: companyRecords.length, attendance: companyRecords.map(({ id, employeeId, attendanceDate, status, approvalStatus }) => ({ id, employeeId, attendanceDate: attendanceDate.toISOString(), status, approvalStatus })), reason } });
+    }
+    return { deleted: records.length };
+});
+
 export const generateEmployeeAttendance = async ({
     companyId,
     employeeId,
@@ -1616,7 +1708,7 @@ export const listAttendanceEmployeeOptions = async ({ companyId, page = 1, limit
         employmentStatus: "ACTIVE",
     };
     const [items, total] = await prisma.$transaction([
-        prisma.employee.findMany({ where, select: { id: true, employeeNumber: true, firstName: true, lastName: true, employmentStatus: true }, orderBy: [{ firstName: "asc" }, { lastName: "asc" }], skip: (safePage - 1) * safeLimit, take: safeLimit }),
+        prisma.employee.findMany({ where, select: { id: true, companyId: true, employeeNumber: true, firstName: true, lastName: true, employmentStatus: true }, orderBy: [{ firstName: "asc" }, { lastName: "asc" }], skip: (safePage - 1) * safeLimit, take: safeLimit }),
         prisma.employee.count({ where }),
     ]);
     return { items, page: safePage, limit: safeLimit, total, totalPages: Math.ceil(total / safeLimit) };

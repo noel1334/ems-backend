@@ -1105,6 +1105,10 @@ model Attendance {
   scheduleId            String?
   scheduledStartAt      DateTime?
   scheduledEndAt        DateTime?
+  checkInWindowStartAt   DateTime?
+  checkInWindowEndAt     DateTime?
+  checkOutWindowStartAt  DateTime?
+  checkOutWindowEndAt    DateTime?
   scheduledMinutes      Int?
   checkInAt             DateTime?
   checkOutAt            DateTime?

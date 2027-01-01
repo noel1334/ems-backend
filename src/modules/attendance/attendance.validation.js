@@ -205,3 +205,28 @@ export const bulkAttendanceClearSchema = z.object({
     ids: z.array(uuidSchema).min(1).max(100),
     reason: z.string().trim().min(3).max(1000),
 });
+
+const clockWindowDateSchema = z.string().datetime({ offset: true }).nullable().optional();
+const attendanceClockWindowsSchema = z.object({
+    checkInWindowStartAt: clockWindowDateSchema,
+    checkInWindowEndAt: clockWindowDateSchema,
+    checkOutWindowStartAt: clockWindowDateSchema,
+    checkOutWindowEndAt: clockWindowDateSchema,
+}).default({});
+
+export const createAttendanceRecordSchema = z.object({
+    companyId: uuidSchema.optional(),
+    employeeId: uuidSchema,
+    attendanceDate: dateSchema,
+    status: z.enum(["PRESENT", "LATE", "ABSENT", "HALF_DAY", "ON_LEAVE", "HOLIDAY", "REST_DAY", "INCOMPLETE", "CORRECTED"]).default("INCOMPLETE"),
+    windows: attendanceClockWindowsSchema.optional(),
+});
+
+export const updateAttendanceClockWindowsSchema = z.object({ windows: attendanceClockWindowsSchema });
+export const bulkAttendanceClockWindowsSchema = z.object({
+    items: z.array(z.object({ id: uuidSchema, windows: attendanceClockWindowsSchema })).min(1).max(100),
+});
+export const bulkAttendanceDeleteSchema = z.object({
+    ids: z.array(uuidSchema).min(1).max(100),
+    reason: z.string().trim().min(3).max(1000),
+});
