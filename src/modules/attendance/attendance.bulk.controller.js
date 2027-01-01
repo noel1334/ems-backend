@@ -54,7 +54,7 @@ export const saveBulkAttendance = asyncHandler(async (req, res) => {
       const existing = await tx.attendance.findUnique({ where: { employeeId_attendanceDate: { employeeId: entry.employeeId, attendanceDate: date } } });
       if (existing?.isLocked || existing?.approvalStatus === "APPROVED" || ["ON_LEAVE", "HOLIDAY", "REST_DAY"].includes(existing?.status)) { skipped++; continue; }
       const windows = normalizeAttendanceClockWindows(entry.windows || {}, date);
-      const data = { status, approvalStatus: "APPROVED", checkInAt: status === "PRESENT" ? existing?.checkInAt ?? date : null, checkOutAt: status === "PRESENT" ? existing?.checkOutAt ?? null : null, notes: `Super Admin monthly bulk attendance (${month})`, ...windows };
+      const data = { status, approvalStatus: "APPROVED", checkInAt: status === "PRESENT" ? existing?.checkInAt ?? null : null, checkOutAt: status === "PRESENT" ? existing?.checkOutAt ?? null : null, notes: `Super Admin monthly bulk attendance (${month})`, ...windows };
       if (existing) { await tx.attendance.update({ where: { id: existing.id }, data }); updated++; }
       else { await tx.attendance.create({ data: { companyId: String(companyId), employeeId: entry.employeeId, attendanceDate: date, approvalStatus: "APPROVED", ...data } }); created++; }
     }

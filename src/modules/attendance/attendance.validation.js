@@ -59,6 +59,7 @@ export const attendanceEventQuerySchema = z.object({
 
 export const checkInSchema = z.object({
     employeeId: uuidSchema.optional(),
+    companyId: uuidSchema.optional(),
 
     occurredAt: dateSchema.optional(),
 
@@ -85,6 +86,7 @@ export const checkInSchema = z.object({
 
 export const checkOutSchema = z.object({
     employeeId: uuidSchema.optional(),
+    companyId: uuidSchema.optional(),
 
     occurredAt: dateSchema.optional(),
 
@@ -110,6 +112,7 @@ export const checkOutSchema = z.object({
 });
 
 export const breakStartSchema = z.object({
+    companyId: uuidSchema.optional(),
     breakName: z.string().trim().max(100).optional(),
 
     occurredAt: dateSchema.optional(),
@@ -128,6 +131,7 @@ export const breakStartSchema = z.object({
 });
 
 export const breakEndSchema = z.object({
+    companyId: uuidSchema.optional(),
     occurredAt: dateSchema.optional(),
 
     source: z

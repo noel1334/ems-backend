@@ -32,8 +32,12 @@ export const checkInController =
             req.body.employeeId ??
             req.user.employeeId;
 
+        const isSuperAdmin = req.permission?.grantedBy === "SUPER_ADMIN";
+        const companyId = isSuperAdmin ? req.body.companyId : req.user.companyId;
+        if (!companyId) throw new AppError("Select a company before recording attendance", 400, "COMPANY_REQUIRED");
+
         const attendance = await checkIn({
-            companyId: req.user.companyId,
+            companyId,
             employeeId,
 
             occurredAt:
@@ -74,9 +78,13 @@ export const checkOutController =
             req.body.employeeId ??
             req.user.employeeId;
 
+        const isSuperAdmin = req.permission?.grantedBy === "SUPER_ADMIN";
+        const companyId = isSuperAdmin ? req.body.companyId : req.user.companyId;
+        if (!companyId) throw new AppError("Select a company before recording attendance", 400, "COMPANY_REQUIRED");
+
         const attendance =
             await checkOut({
-                companyId: req.user.companyId,
+                companyId,
                 employeeId,
 
                 occurredAt:
@@ -113,10 +121,12 @@ export const checkOutController =
 
 export const startBreakController =
     asyncHandler(async (req, res) => {
+        const isSuperAdmin = req.permission?.grantedBy === "SUPER_ADMIN";
+        const companyId = isSuperAdmin ? req.body.companyId : req.user.companyId;
+        if (!companyId) throw new AppError("Select a company before managing attendance breaks", 400, "COMPANY_REQUIRED");
         const result =
             await startBreak({
-                companyId:
-                    req.user.companyId,
+                companyId,
 
                 attendanceId:
                     req.params.id,
@@ -144,10 +154,12 @@ export const startBreakController =
 
 export const endBreakController =
     asyncHandler(async (req, res) => {
+        const isSuperAdmin = req.permission?.grantedBy === "SUPER_ADMIN";
+        const companyId = isSuperAdmin ? req.body.companyId : req.user.companyId;
+        if (!companyId) throw new AppError("Select a company before managing attendance breaks", 400, "COMPANY_REQUIRED");
         const result =
             await endBreak({
-                companyId:
-                    req.user.companyId,
+                companyId,
 
                 attendanceId:
                     req.params.id,
@@ -203,44 +215,31 @@ export const getAttendanceController =
 
         return res.status(200).json({
             success: true,
-            data: result,
+            data: attendance,
         });
     });
 
 export const listAttendanceController =
     asyncHandler(async (req, res) => {
-        const result =
-            await listAttendance({
-                // Only a verified platform Super Admin may read across companies.
-                companyId: req.permission?.grantedBy === "SUPER_ADMIN" ? undefined : req.user.companyId,
+        const isSuperAdmin = req.permission?.grantedBy === "SUPER_ADMIN";
+        const companyId = isSuperAdmin
+            ? String(req.query.companyId ?? "").trim()
+            : req.user.companyId;
 
-                ...req.query,
+        if (isSuperAdmin && !companyId) {
+            throw new AppError("Select a company before viewing attendance", 400, "COMPANY_REQUIRED");
+        }
 
-                page: Number(
-                    req.query.page ?? 1,
-                ),
-
-                limit: Number(
-                    req.query.limit ?? 20,
-                ),
-
-                from: req.query.from
-                    ? new Date(
-                        req.query.from,
-                    )
-                    : undefined,
-
-                to: req.query.to
-                    ? new Date(
-                        req.query.to,
-                    )
-                    : undefined,
-            });
-
-        return res.status(200).json({
-            success: true,
-            data: result,
+        const result = await listAttendance({
+            ...req.query,
+            companyId,
+            page: Number(req.query.page ?? 1),
+            limit: Number(req.query.limit ?? 20),
+            from: req.query.from ? new Date(req.query.from) : undefined,
+            to: req.query.to ? new Date(req.query.to) : undefined,
         });
+
+        return res.status(200).json({ success: true, data: result });
     });
 
 export const getEmployeeAttendanceController =
@@ -377,10 +376,17 @@ export const attendanceReportController =
     });
 
 export const listAttendanceEmployeeOptionsController = asyncHandler(async (req, res) => {
+    const isSuperAdmin = req.permission?.grantedBy === "SUPER_ADMIN";
+    const companyId = isSuperAdmin
+        ? String(req.query.companyId ?? "").trim()
+        : req.user.companyId;
+
+    if (isSuperAdmin && !companyId) {
+        throw new AppError("Select a company before loading attendance employees", 400, "COMPANY_REQUIRED");
+    }
+
     const data = await listAttendanceEmployeeOptions({
-        // Platform Super Admin has no companyId; permission middleware
-        // grants this global directory read only to the verified system role.
-        companyId: req.permission?.grantedBy === "SUPER_ADMIN" ? undefined : req.user.companyId,
+        companyId,
         page: req.query.page,
         limit: req.query.limit,
     });
